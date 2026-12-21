@@ -1,0 +1,23 @@
+# Switch 2 patches
+
+Diffs against upstream [rexglue-sdk v0.13.1](https://github.com/rexglue/rexglue-sdk/releases/tag/v0.13.1)
+(`0834472`) and its submodules. Apply them with `scripts/apply_patches.sh`.
+
+| Patch | Applies to | Contents |
+| --- | --- | --- |
+| `0001-rexglue-sdk-v0.13.1-switch2.patch` | rexglue-sdk root | Switch 2 platform layer (memory, fibers, dynlib), `src/apu/switch2` audio driver, `src/hid/switch2`, `src/ui/switch2`, `nn::vi` Vulkan surface, Xenos Vulkan renderer changes for NVK, CMake changes |
+| `0002-ffmpeg-submodule-switch2.patch` | `thirdparty/FFmpeg` (`0604b46`) | Switch 2 aarch64 FFmpeg config (`config_switch2_aarch64.h`) |
+| `0003-spdlog-submodule-switch2.patch` | `thirdparty/spdlog` | `tm_gmtoff` guard for Switch |
+| `0004-renderdoc-header-switch2.patch` | `thirdparty/renderdoc/renderdoc_app.h` | Treat `__SWITCH__` like Linux for the calling convention macro |
+
+Notable changes in `0001` (verified on hardware in `BUILD_V39`/`V40` unless noted):
+
+- safe 8-bit non-HDR `resolve_to_texture` gate (`FindResolveDestinationAllowOverlap` only for
+  unsigned `k_8_8_8_8` sources with `exp_bias == 0`; HDR, float, gamma and signed resolves keep the strict path);
+- 30 FPS frame pacer, target `33.0 ms`;
+- `Switch2AudioDriver` audio buffer ring leak fix;
+- 64 MB VMA blocks;
+- 1024-entry descriptor pool;
+- experimental `FillXVideoMode` `960x540` toggle (`BUILD_V41`, not yet tested on hardware).
+
+The patches contain no game code or game data.

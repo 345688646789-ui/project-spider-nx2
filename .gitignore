@@ -1,0 +1,44 @@
+# Game files and dumps (never commit)
+*.xex
+*.xexp
+*.dll
+*.pkz
+*.iso
+*.xiso
+*.god
+input/
+data/
+dump/
+local/
+
+# Recompiled game code (derived from copyrighted executables)
+generated/
+recompiled/
+ppc/
+
+# Build outputs and binaries
+*.nro
+*.nro.xz
+*.nsp
+*.elf
+*.nacp
+*.o
+*.a
+*.so
+*.dylib
+build*/
+out/
+cmake-*/
+v*-backup/
+
+# Logs and caches
+*.log
+cache/
+
+# External SDK checkout
+rexglue-sdk/
+
+# OS / editor
+.DS_Store
+__pycache__/
+*.pyc

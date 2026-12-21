@@ -1,0 +1,14 @@
+{
+  "title": "Spider-Man: Shattered Dimensions",
+  "title_id": "41560881",
+  "version": "0.0.0.1",
+  "discs": {
+    "1": {
+      "media_id": "06AAF6AB",
+      "executables": {
+        "default.xex": "02fc7df33afb94fb2e3a0cf7ccfbf59cc357beb6351cc3c906a60e56aaf487f4",
+        "data/gamelogic.dll": "fee24e5257c3c735ba0a8a01dbe9d01fa8a2abb97d48ed5d90f7350ce8179fc6"
+      }
+    }
+  }
+}

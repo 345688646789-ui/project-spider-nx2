@@ -1,0 +1,23 @@
+template_dir = "templates"
+
+[project]
+name = "spidermansd"
+sdk_version = "0.13.1"
+game_root = "input"
+
+# Version 0.0.0.1, media 06AAF6AB. Every address below belongs to the executables whose hashes are
+# pinned in disc-manifest.json.
+[entrypoint]
+file_path = "input/default.xex"
+out_directory_path = "generated/default"
+# C runtime setjmp/longjmp, found by their register save and restore (std r13,152(r3) /
+# ld r13,152(r7)) before the first run.
+setjmp_address = 0x822C0260
+longjmp_address = 0x822BFE50
+
+# The game's own code; default.xex holds the engine.
+[[modules]]
+file_path = "input/data/gamelogic.dll"
+guest_path = 'game:\data\gamelogic.dll'
+project_name = "spidermansd_gamelogic"
+out_directory_path = "generated/gamelogic"
