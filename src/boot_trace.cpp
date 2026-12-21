@@ -16,6 +16,19 @@ extern "C" void Switch2DumpBlackbox(const char* reason);
 #include <exception>
 #include <switch.h>
 
+// BUILD_V42 final: on-screen FPS counter is hidden by default; L + R + Plus toggles it.
+namespace {
+std::atomic<int> g_fps_hud_visible{0};
+}
+extern "C" int Switch2FpsHudVisible(void) {
+  return g_fps_hud_visible.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2ToggleFpsHud(void) {
+  const int now = g_fps_hud_visible.load(std::memory_order_relaxed) ? 0 : 1;
+  g_fps_hud_visible.store(now, std::memory_order_relaxed);
+  return now;
+}
+
 
 namespace {
 constexpr const char* kDir1 = "sdmc:/switch/spidermansd";
@@ -28,7 +41,7 @@ pthread_mutex_t g_trace_mutex = PTHREAD_MUTEX_INITIALIZER;
 thread_local bool t_in_trace = false;
 uint32_t g_trace_lines = 0;
 
-// BUILD_V41: keep the trace files open instead of fopen/fflush/fclose per line, and
+// BUILD_V42: keep the trace files open instead of fopen/fflush/fclose per line, and
 // commit the SD card at most once per second for routine lines (crashes still commit).
 FILE* g_trace_fp = nullptr;
 FILE* g_fallback_fp = nullptr;
@@ -84,7 +97,7 @@ std::atomic<uint32_t> g_prof_ph_skip{0};
 std::atomic<uint32_t> g_prof_inv_fetch{0};
 thread_local uint64_t t_nested_wait_ticks = 0;
 
-// BUILD_V41: Zero-overhead static RAM black-box ring buffer (2048 x 128 B = 256 KB).
+// BUILD_V42: Zero-overhead static RAM black-box ring buffer (2048 x 128 B = 256 KB).
 constexpr uint32_t kBlackboxSlots = 2048;
 constexpr size_t kBlackboxLineBytes = 128;
 char g_bb_ring[kBlackboxSlots][kBlackboxLineBytes];
@@ -134,7 +147,7 @@ extern "C" void BootTrace(const char* fmt, ...) {
   va_end(ap);
   std::strcat(buf, "\n");
 
-  // BUILD_V41: drop routine per-event spam (it costs SD writes during gameplay).
+  // BUILD_V42: drop routine per-event spam (it costs SD writes during gameplay).
   if (std::strstr(buf, "Thread: pthread_create ok") || std::strstr(buf, "aligned_alloc large:") ||
       std::strstr(buf, "large allocation:") || std::strstr(buf, "GPU: IssueSwap #") ||
       std::strstr(buf, "Present #")) {
@@ -219,7 +232,7 @@ extern "C" void Switch2NoteAudio(int event_type, uint32_t val) {
       break;
     case 2:
       g_audio_xaudio_clients.fetch_add(1, std::memory_order_relaxed);
-      BootTrace("[boot] BUILD_V41 AUDIO: XAudioRegisterRenderDriverClient cb=0x%08X", val);
+      BootTrace("[boot] BUILD_V42 AUDIO: XAudioRegisterRenderDriverClient cb=0x%08X", val);
       break;
     case 3:
       g_audio_xaudio_submits.fetch_add(1, std::memory_order_relaxed);
@@ -235,11 +248,11 @@ extern "C" void Switch2NoteFileOpen(const char* path, uint32_t status) {
   if (failed) {
     const uint32_t fidx = g_fs_open_fail.fetch_add(1, std::memory_order_relaxed) + 1;
     if (fidx <= 60) {
-      BootTrace("[boot] BUILD_V41 FS FAIL #%u (open #%u): '%s' -> 0x%08X", fidx, idx,
+      BootTrace("[boot] BUILD_V42 FS FAIL #%u (open #%u): '%s' -> 0x%08X", fidx, idx,
                 path ? path : "(null)", status);
     }
   } else if (idx <= 60 || (path && (std::strstr(path, ".usm") || std::strstr(path, ".USM")))) {
-    BootTrace("[boot] BUILD_V41 FS #%u: '%s' -> 0x%08X", idx, path ? path : "(null)", status);
+    BootTrace("[boot] BUILD_V42 FS #%u: '%s' -> 0x%08X", idx, path ? path : "(null)", status);
     if (path && (std::strstr(path, ".usm") || std::strstr(path, ".USM"))) {
       Switch2BlackboxRecord("USM open #%u '%s' st=0x%08X", idx, path, status);
     }
@@ -248,7 +261,7 @@ extern "C" void Switch2NoteFileOpen(const char* path, uint32_t status) {
 
 extern "C" void Switch2NoteXamUi(const char* api, const char* detail) {
   const uint32_t n = g_xam_ui_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-  BootTrace("[boot] BUILD_V41 XAM_UI #%u: %s (%s)", n, api ? api : "?", detail ? detail : "");
+  BootTrace("[boot] BUILD_V42 XAM_UI #%u: %s (%s)", n, api ? api : "?", detail ? detail : "");
 }
 
 extern "C" void Switch2NoteOverlapped(const char* kind, uint32_t overlapped,
@@ -258,7 +271,7 @@ extern "C" void Switch2NoteOverlapped(const char* kind, uint32_t overlapped,
     g_ovl_deferred.fetch_add(1, std::memory_order_relaxed);
   }
   if (n <= 40) {
-    BootTrace("[boot] BUILD_V41 OVL #%u: %s ovl=0x%08X ev=0x%08X res=0x%08X",
+    BootTrace("[boot] BUILD_V42 OVL #%u: %s ovl=0x%08X ev=0x%08X res=0x%08X",
               n, kind ? kind : "?", overlapped, event_handle, result);
   }
 }
@@ -279,11 +292,11 @@ extern "C" void Switch2DumpStallWatchdog(uint32_t swaps, uint64_t draws, uint64_
   const uint64_t now = NowMs();
   Switch2BlackboxRecord("WATCHDOG swaps=%u draws=%llu resolves=%llu", swaps, static_cast<unsigned long long>(draws), static_cast<unsigned long long>(resolves));
   Switch2DumpBlackbox("watchdog");
-  BootTrace("[boot] BUILD_V41 STALL WATCHDOG (5s no new draws): swaps=%u vdswap=%u draws=%llu resolves=%llu ring=0x%08X+0x%X rptr=0x%X wptr=0x%X",
+  BootTrace("[boot] BUILD_V42 STALL WATCHDOG (5s no new draws): swaps=%u vdswap=%u draws=%llu resolves=%llu ring=0x%08X+0x%X rptr=0x%X wptr=0x%X",
             swaps, g_vdswap_count.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(draws), static_cast<unsigned long long>(resolves),
             ring_ptr, ring_size, rptr, wptr);
-  BootTrace("[boot] BUILD_V41 STALL AUDIO/FS/XAM: audout=%u fills=%u xaudio_clients=%u xaudio_submits=%u fs_opens=%u fs_fails=%u xam_ui=%u ovl=%u def=%u disp_hb=%llu disp_pend=%d",
+  BootTrace("[boot] BUILD_V42 STALL AUDIO/FS/XAM: audout=%u fills=%u xaudio_clients=%u xaudio_submits=%u fs_opens=%u fs_fails=%u xam_ui=%u ovl=%u def=%u disp_hb=%llu disp_pend=%d",
             g_audio_audout_ready.load(std::memory_order_relaxed),
             g_audio_fill_calls.load(std::memory_order_relaxed),
             g_audio_xaudio_clients.load(std::memory_order_relaxed),
@@ -304,7 +317,7 @@ extern "C" void Switch2DumpStallWatchdog(uint32_t swaps, uint64_t draws, uint64_
   for (int i = 0; i < 64; ++i) {
     if (snapshot[i].tid == 0) continue;
     const uint64_t age_ms = (now >= snapshot[i].since_ms) ? (now - snapshot[i].since_ms) : 0;
-    BootTrace("[boot] BUILD_V41 THR tid=%u name='%s' state=%s obj=%s arg0=0x%08X arg1=0x%08X lr=0x%08X start=0x%08X age=%llums waits=%u",
+    BootTrace("[boot] BUILD_V42 THR tid=%u name='%s' state=%s obj=%s arg0=0x%08X arg1=0x%08X lr=0x%08X start=0x%08X age=%llums waits=%u",
               snapshot[i].tid, snapshot[i].name[0] ? snapshot[i].name : "?",
               snapshot[i].state, snapshot[i].obj_type[0] ? snapshot[i].obj_type : "-",
               snapshot[i].arg0, snapshot[i].arg1, snapshot[i].lr, snapshot[i].start_addr,
@@ -432,12 +445,12 @@ void OnTerminate() {
 __attribute__((constructor(101))) void BootTraceEarlyCtor() {
   g_sd_ready = true;
   std::set_terminate(OnTerminate);
-  BootTrace("[boot] BUILD_V41 ctor(101): static constructors starting (XAM bodies=230, XBDM bodies=255)");
+  BootTrace("[boot] BUILD_V42 ctor(101): static constructors starting (XAM bodies=230, XBDM bodies=255)");
   Switch2LogHeapShrink();
 }
 
 __attribute__((constructor(65535))) void BootTraceLateCtor() {
-  BootTrace("[boot] BUILD_V41 ctor(65535): reached (runtime constructors such as mimalloc are done; module registrars follow)");
+  BootTrace("[boot] BUILD_V42 ctor(65535): reached (runtime constructors such as mimalloc are done; module registrars follow)");
 }
 }  // namespace
 
@@ -493,7 +506,7 @@ extern "C" void Switch2DumpBlackbox(const char* reason) {
     const uint32_t total = g_bb_write_seq.load(std::memory_order_acquire);
     const uint32_t count = total < kBlackboxSlots ? total : kBlackboxSlots;
     const uint32_t start = total - count;
-    std::fprintf(fp, "# BUILD_V41 BLACKBOX dump #%u reason=%s total_events=%u showing=%u now_ms=%llu\n",
+    std::fprintf(fp, "# BUILD_V42 BLACKBOX dump #%u reason=%s total_events=%u showing=%u now_ms=%llu\n",
                  dump_id, reason ? reason : "manual", total, count,
                  static_cast<unsigned long long>(NowMs()));
     for (uint32_t i = 0; i < count; ++i) {
@@ -508,7 +521,7 @@ extern "C" void Switch2DumpBlackbox(const char* reason) {
     std::fclose(fp);
     fsdevCommitDevice("sdmc");
   }
-  BootTrace("[boot] BUILD_V41 BLACKBOX dumped #%u (%s): %s (%u lines)",
+  BootTrace("[boot] BUILD_V42 BLACKBOX dumped #%u (%s): %s (%u lines)",
             dump_id, reason ? reason : "manual", path, written);
   g_bb_dumping.store(false, std::memory_order_release);
 }
@@ -620,14 +633,14 @@ extern "C" void Switch2NoteDeferredClear(void) {
 extern "C" void Switch2InitClocks(void) {
   const Result init_rc = clkrstInitialize();
   if (R_FAILED(init_rc)) {
-    BootTrace("[boot] BUILD_V41 CLOCKS: clkrstInitialize FAILED rc=0x%X", init_rc);
+    BootTrace("[boot] BUILD_V42 CLOCKS: clkrstInitialize FAILED rc=0x%X", init_rc);
     return;
   }
   g_clkrst_ready = true;
   ClkrstSession cpu_ses{};
   const Result open_rc = clkrstOpenSession(&cpu_ses, PcvModuleId_CpuBus, 3);
   if (R_FAILED(open_rc)) {
-    BootTrace("[boot] BUILD_V41 CLOCKS: clkrstOpenSession(CpuBus) FAILED rc=0x%X", open_rc);
+    BootTrace("[boot] BUILD_V42 CLOCKS: clkrstOpenSession(CpuBus) FAILED rc=0x%X", open_rc);
     return;
   }
   u32 cur_hz = 0;
@@ -649,7 +662,7 @@ extern "C" void Switch2InitClocks(void) {
   }
   clkrstCloseSession(&cpu_ses);
   const uint32_t gpu_mhz = ReadClockMHz(PcvModuleId_GPU);
-  BootTrace("[boot] BUILD_V41 CLOCKS: CPU %u->%u MHz (max=%u MHz, rates=%d, rc=0x%X), GPU %u MHz (unchanged)",
+  BootTrace("[boot] BUILD_V42 CLOCKS: CPU %u->%u MHz (max=%u MHz, rates=%d, rc=0x%X), GPU %u MHz (unchanged)",
             cur_hz / 1000000u, now_hz / 1000000u, max_hz / 1000000u, count, set_rc, gpu_mhz);
 }
 
@@ -792,7 +805,7 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
   const uint32_t r2tm4 = g_prof_r2t_miss[4].exchange(0, std::memory_order_relaxed);
   const uint32_t bar_orig = g_prof_bar_orig.exchange(0, std::memory_order_relaxed);
   const uint32_t bar_emit = g_prof_bar_emit.exchange(0, std::memory_order_relaxed);
-  BootTrace("[boot] BUILD_V41 PERF: fps=%.1f avg=%.1fms p95=%.1fms fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
+  BootTrace("[boot] BUILD_V42 PERF: fps=%.1f avg=%.1fms p95=%.1fms fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
             fps, avg_ms, p95_ms,
             static_cast<double>(t_fwait) * to_ms_per_frame,
             static_cast<double>(t_rwait) * to_ms_per_frame,

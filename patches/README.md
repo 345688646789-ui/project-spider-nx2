@@ -18,6 +18,9 @@ Notable changes in `0001` (verified on hardware in `BUILD_V39`/`V40` unless note
 - `Switch2AudioDriver` audio buffer ring leak fix;
 - 64 MB VMA blocks;
 - 1024-entry descriptor pool;
-- experimental `FillXVideoMode` `960x540` toggle (`BUILD_V41`, not yet tested on hardware).
+- `FillXVideoMode` `960x540` toggle (`BUILD_V41`, confirmed most stable on Switch 2 handheld);
+- v1.0 (`BUILD_V42`, polish pending hardware confirmation): on-screen FPS counter hidden by default,
+  drawn only when `Switch2FpsHudVisible()` is true (`vulkan_presenter.cpp`); `L + R + Plus` toggles it,
+  `L + R + Minus` stays the black-box dump (`switch2_input_driver.cpp`).
 
 The patches contain no game code or game data.

@@ -67,18 +67,19 @@ class SpidermansdSwitch2App : public rex::app::TitleApp {
 }  // namespace
 
 int main(int argc, char** argv) {
-  BootTrace("[boot] BUILD_V41 main(): entered (argc=%d)", argc);
-  BootTrace("[boot] BUILD_V41 EXP DOWNSCALE: video mode reported to title = 960x540 (16:9, widescreen=1, hi_def=1), was 1280x720 -> title picks 1120x632");
+  BootTrace("[boot] BUILD_V42 main(): entered (argc=%d)", argc);
+  BootTrace("[boot] BUILD_V42 FINAL v1.0: FPS counter hidden by default; press L + R + Plus to toggle it; L + R + Minus = black-box dump");
+  BootTrace("[boot] BUILD_V42 EXP DOWNSCALE: video mode reported to title = 960x540 (16:9, widescreen=1, hi_def=1), was 1280x720 -> title picks 1120x632");
   Switch2InitClocks();
   // BUILD_V11: disable NAK uniform-GPR promotion before any Vulkan device exists
   // (OunceVK / NVK 0x808 OpKill shader glitches). An explicit NAK_DEBUG still wins.
   setenv("NAK_DEBUG", "nougpr", 0);
-  // BUILD_V41: do not read Mesa/NVK disk shader cache wholesale before the first frame (aw-nx2).
+  // BUILD_V42: do not read Mesa/NVK disk shader cache wholesale before the first frame (aw-nx2).
   setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
-  // BUILD_V41: async Vulkan submit thread in Mesa/OunceVK (UnleashedRecomp-NX2).
+  // BUILD_V42: async Vulkan submit thread in Mesa/OunceVK (UnleashedRecomp-NX2).
   setenv("MESA_VK_ENABLE_SUBMIT_THREAD", "1", 0);
-  BootTrace("[boot] BUILD_V41 MESA_VK_ENABLE_SUBMIT_THREAD=%s", getenv("MESA_VK_ENABLE_SUBMIT_THREAD") ? getenv("MESA_VK_ENABLE_SUBMIT_THREAD") : "(unset)");
-  BootTrace("[boot] BUILD_V41 NAK_DEBUG=%s", getenv("NAK_DEBUG") ? getenv("NAK_DEBUG") : "(unset)");
+  BootTrace("[boot] BUILD_V42 MESA_VK_ENABLE_SUBMIT_THREAD=%s", getenv("MESA_VK_ENABLE_SUBMIT_THREAD") ? getenv("MESA_VK_ENABLE_SUBMIT_THREAD") : "(unset)");
+  BootTrace("[boot] BUILD_V42 NAK_DEBUG=%s", getenv("NAK_DEBUG") ? getenv("NAK_DEBUG") : "(unset)");
   const auto sock_rc = socketInitializeDefault();
   BootTrace("[boot] main(): socketInitializeDefault -> 0x%x", static_cast<unsigned>(sock_rc));
 
@@ -99,25 +100,27 @@ int main(int argc, char** argv) {
   raw_args.push_back("--cache_root=sdmc:/switch/spidermansd/cache");
   raw_args.push_back("--log_file=sdmc:/switch/spidermansd/logs/spidermansd.log");
   raw_args.push_back("--kernel.headless=true");
-  // BUILD_V41: force English language & voiceover (XLanguage::kEnglish = 1) regardless of Switch OS language.
+  // BUILD_V42: force English language & voiceover (XLanguage::kEnglish = 1) regardless of Switch OS language.
   raw_args.push_back("--kernel.user_language=1");
-  // BUILD_V41: async shader compilation re-enabled (default); incomplete frames are still not skipped.
+  // BUILD_V42 final: US console country (103) -> XamGetLocale reports United States.
+  raw_args.push_back("--kernel.user_country=103");
+  // BUILD_V42: async shader compilation re-enabled (default); incomplete frames are still not skipped.
   raw_args.push_back("--gpu.vulkan.async_skip_incomplete_frames=false");
-  // BUILD_V41: fix Spider-Sense black screen & Z-clipping corruption (Xenia #666).
+  // BUILD_V42: fix Spider-Sense black screen & Z-clipping corruption (Xenia #666).
   raw_args.push_back("--gpu.xenos.force_depth_clamp=true");
-  // BUILD_V41: restore clear_memory_page_state=true (100% clean V18 lighting, UI & text);
+  // BUILD_V42: restore clear_memory_page_state=true (100% clean V18 lighting, UI & text);
   // .usm cutscenes stay 30 FPS via RevalidateRange(..., allow_invalid=true) in SharedMemory!
   raw_args.push_back("--gpu.xenos.clear_memory_page_state=true");
-  // BUILD_V41: enable bug-fixed resolve_to_texture (EndRenderPass + tiled/pitch check + on-demand flush + kD24FS8 + k_8 + vkCmdCopyImage).
+  // BUILD_V42: enable bug-fixed resolve_to_texture (EndRenderPass + tiled/pitch check + on-demand flush + kD24FS8 + k_8 + vkCmdCopyImage).
   raw_args.push_back("--gpu.xenos.resolve_to_texture=true");
-  // BUILD_V41: handheld 561 MHz GPU speedups (single submit/frame, no 2x MSAA, 32-bpp sRGB gamma RTs, no host OQ stalls).
+  // BUILD_V42: handheld 561 MHz GPU speedups (single submit/frame, no 2x MSAA, 32-bpp sRGB gamma RTs, no host OQ stalls).
   raw_args.push_back("--gpu.vulkan.submit_on_primary_buffer_end=false");
-  // BUILD_V41: disable anisotropic texture filtering on Switch 2 handheld 561 MHz GPU (saves texture bandwidth).
+  // BUILD_V42: disable anisotropic texture filtering on Switch 2 handheld 561 MHz GPU (saves texture bandwidth).
   raw_args.push_back("--gpu.anisotropic_override=0");
   raw_args.push_back("--gpu.xenos.native_2x_msaa=false");
   raw_args.push_back("--gpu.xenos.gamma_render_target_as_unorm16=false");
   raw_args.push_back("--gpu.xenos.occlusion_query_enable=false");
-  // BUILD_V41: disable guest 60 Hz VBlank quantization (Switch 2 FIFO swapchain still caps at 60 Hz without tearing).
+  // BUILD_V42: disable guest 60 Hz VBlank quantization (Switch 2 FIFO swapchain still caps at 60 Hz without tearing).
   raw_args.push_back("--gpu.vsync=false");
   for (int i = 1; i < argc; ++i) {
     if (argv[i]) {

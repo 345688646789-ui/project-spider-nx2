@@ -159,7 +159,7 @@ index fb198ff..721f53f 100644
  
    /** Disposes and decommits all memory and clears the page table. */
 diff --git a/include/rex/kernel/xboxkrnl.h b/include/rex/kernel/xboxkrnl.h
-index 08168a8..f4bd591 100644
+index 08168a8..8c29b1b 100644
 --- a/include/rex/kernel/xboxkrnl.h
 +++ b/include/rex/kernel/xboxkrnl.h
 @@ -161,11 +161,23 @@ REX_STATIC_ASSERT_SIZE(X_VIDEO_MODE, 48);
@@ -167,7 +167,7 @@ index 08168a8..f4bd591 100644
  inline void FillXVideoMode(const VideoMode& mode, X_VIDEO_MODE& out) {
    std::memset(&out, 0, sizeof(X_VIDEO_MODE));
 +#if defined(__SWITCH__)
-+  // BUILD_V41 EXPERIMENTAL: report 960x540 (exact 16:9, 85.7% of 1120x632, ~26.5% fewer pixels).
++  // BUILD_V42 EXPERIMENTAL: report 960x540 (exact 16:9, 85.7% of 1120x632, ~26.5% fewer pixels).
 +  // The title takes its resolution from XGetVideoMode and keeps the requested size when
 +  // width*height <= 1120*632, so this should shrink the front buffer and 3D targets.
 +  // Keep the HD flag set: the title stores it and uses it (it would be 0 for 960x540).
@@ -627,7 +627,7 @@ index 0000000..3e43109
 +target_link_libraries(rexapu-switch2 PRIVATE rexbase)
 diff --git a/src/apu/switch2/switch2_audio_driver.cpp b/src/apu/switch2/switch2_audio_driver.cpp
 new file mode 100644
-index 0000000..2ceb4af
+index 0000000..ad8e587
 --- /dev/null
 +++ b/src/apu/switch2/switch2_audio_driver.cpp
 @@ -0,0 +1,160 @@
@@ -663,10 +663,10 @@ index 0000000..2ceb4af
 +    if (R_SUCCEEDED(rc_init) && R_SUCCEEDED(rc_start)) {
 +      audout_ready_ = true;
 +      Switch2NoteAudio(0, 1);
-+      BootTrace("[boot] BUILD_V41 AUDIO: audout ready (init=0x%x start=0x%x)", rc_init, rc_start);
++      BootTrace("[boot] BUILD_V42 AUDIO: audout ready (init=0x%x start=0x%x)", rc_init, rc_start);
 +    } else {
 +      Switch2NoteAudio(0, 0);
-+      BootTrace("[boot] BUILD_V41 AUDIO: audout FAILED (init=0x%x start=0x%x)", rc_init, rc_start);
++      BootTrace("[boot] BUILD_V42 AUDIO: audout FAILED (init=0x%x start=0x%x)", rc_init, rc_start);
 +      REXAPU_WARN("Switch2AudioDriver: audout init failed, running silent");
 +    }
 +    return Ok();
@@ -705,7 +705,7 @@ index 0000000..2ceb4af
 +
 + private:
 +  void AudioLoop() {
-+    // BUILD_V41: audio output above guest threads (0x3B) and GPU (0x2C).
++    // BUILD_V42: audio output above guest threads (0x3B) and GPU (0x2C).
 +    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
 +    constexpr u32 kFrames = 1024;
 +    constexpr u32 kOutCh = 2;
@@ -1374,7 +1374,7 @@ index 7641722..2911392 100644
    std::error_code ec;
    std::filesystem::create_directories(folder, ec);
 diff --git a/src/base/logger.cpp b/src/base/logger.cpp
-index b9c402d..9f545eb 100644
+index b9c402d..612a38e 100644
 --- a/src/base/logger.cpp
 +++ b/src/base/logger.cpp
 @@ -1,3 +1,4 @@
@@ -1387,7 +1387,7 @@ index b9c402d..9f545eb 100644
    void sink_it_(const spdlog::details::log_msg& message) override {
      state_.Dispatch(message, t_sequence);
 +#if REX_PLATFORM_SWITCH2
-+    // BUILD_V41: no per-line SD flush (the periodic flusher writes every flush_interval seconds);
++    // BUILD_V42: no per-line SD flush (the periodic flusher writes every flush_interval seconds);
 +    // only errors/critical hit the card immediately, so log spam cannot stall the game.
 +    if (message.level >= spdlog::level::err) {
 +      flush_();
@@ -2113,7 +2113,7 @@ index 9fcc807..d66e73c 100644
    return value;
  }
 diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
-index 7b51977..35ecc74 100644
+index 7b51977..48333e0 100644
 --- a/src/base/threading_posix.cpp
 +++ b/src/base/threading_posix.cpp
 @@ -1,3 +1,4 @@
@@ -2130,7 +2130,7 @@ index 7b51977..35ecc74 100644
  
  #include <signal.h>
 +#if REX_PLATFORM_SWITCH2
-+// BUILD_V41: Horizon has no signals; suspend/resume of other threads uses svcSetThreadActivity.
++// BUILD_V42: Horizon has no signals; suspend/resume of other threads uses svcSetThreadActivity.
 +#include <switch.h>
 +#endif
  
@@ -2352,7 +2352,7 @@ index 7b51977..35ecc74 100644
        return true;
      }
 +#if REX_PLATFORM_SWITCH2
-+    // BUILD_V41: stop the other thread in the kernel wherever it is (pthread_kill is a no-op shim).
++    // BUILD_V42: stop the other thread in the kernel wherever it is (pthread_kill is a no-op shim).
 +    if (horizon_handle_ == INVALID_HANDLE) {
 +      return false;
 +    }
@@ -2375,7 +2375,7 @@ index 7b51977..35ecc74 100644
        suspend_result_.store(kRedirectWaiting, std::memory_order_relaxed);
        suspend_pending_.store(true, std::memory_order_release);
 +#if REX_PLATFORM_SWITCH2
-+      // BUILD_V41: pause the target in the kernel and evaluate the filter on its dumped PC.
++      // BUILD_V42: pause the target in the kernel and evaluate the filter on its dumped PC.
 +      {
 +        bool ok = false;
 +        if (horizon_handle_ != INVALID_HANDLE &&
@@ -2438,7 +2438,7 @@ index 7b51977..35ecc74 100644
    g_current_thread_condition = &thread->handle_;
 +#if REX_PLATFORM_SWITCH2
 +  thread->handle_.horizon_handle_ = threadGetCurHandle();
-+  // BUILD_V41: host service threads run above the time-sliced guest band (0x3B).
++  // BUILD_V42: host service threads run above the time-sliced guest band (0x3B).
 +  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
 +#endif
    {
@@ -3046,7 +3046,7 @@ index 958fff9..c3d6258 100644
        AND NOT REXGLUE_ENABLE_SANITIZERS
    )
 diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
-index d619981..65f1489 100644
+index d619981..2489c53 100644
 --- a/src/gpu/xenos/command_processor.cpp
 +++ b/src/gpu/xenos/command_processor.cpp
 @@ -1,3 +1,8 @@
@@ -3091,7 +3091,7 @@ index d619981..65f1489 100644
 +    write_ptr_index_.store(0);
      primary_buffer_ptr_ = ptr;
      primary_buffer_size_ = static_cast<u32>(1) << (size_log2 + 3);
-+    BootTrace("[boot] BUILD_V41 GPU: ringbuffer initialized ptr=0x%08X size=0x%X", ptr,
++    BootTrace("[boot] BUILD_V42 GPU: ringbuffer initialized ptr=0x%08X size=0x%X", ptr,
 +              primary_buffer_size_);
    });
  }
@@ -3103,7 +3103,7 @@ index d619981..65f1489 100644
 +  static bool traced_first_ring_write = false;
 +  if (!traced_first_ring_write && value != 0) {
 +    traced_first_ring_write = true;
-+    BootTrace("[boot] BUILD_V41 GPU: first ringbuffer write pointer update wptr=0x%X ring=0x%08X",
++    BootTrace("[boot] BUILD_V42 GPU: first ringbuffer write pointer update wptr=0x%X ring=0x%08X",
 +              value, primary_buffer_ptr_);
 +  }
    write_ptr_index_ = value;
@@ -3234,7 +3234,7 @@ index 0000000..cdf70d0
 @@ -0,0 +1 @@
 +REX_VK_FUNCTION(vkCreateViSurfaceNN)
 diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
-index aae5dc3..cfb2942 100644
+index aae5dc3..ce3cd59 100644
 --- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
 +++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
 @@ -1,3 +1,4 @@
@@ -3257,7 +3257,7 @@ index aae5dc3..cfb2942 100644
 +  BootTrace("[boot] VulkanDevice: calling vkCreateDevice");
    const VkResult device_create_result =
        ifn.vkCreateDevice(physical_device, &device_create_info, nullptr, &device->device_);
-+  BootTrace("[boot] BUILD_V41 VulkanDevice: vkCreateDevice -> %d depthClamp=%d", static_cast<int>(device_create_result), device->properties_.depthClamp ? 1 : 0);
++  BootTrace("[boot] BUILD_V42 VulkanDevice: vkCreateDevice -> %d depthClamp=%d", static_cast<int>(device_create_result), device->properties_.depthClamp ? 1 : 0);
    if (device_create_result != VK_SUCCESS) {
      REXUI_FAIL(nullptr,
                 "Failed to create a Vulkan logical device from the physical device "
@@ -3397,7 +3397,7 @@ index 07f161e..1974114 100644
      bool ext_1_1_KHR_get_physical_device_properties2 = false;
      bool ext_EXT_debug_utils = false;
 diff --git a/src/gpu/xenos/host/vulkan/vulkan_mem_alloc.cpp b/src/gpu/xenos/host/vulkan/vulkan_mem_alloc.cpp
-index 7bce961..8f5eaf2 100644
+index 7bce961..ea2146e 100644
 --- a/src/gpu/xenos/host/vulkan/vulkan_mem_alloc.cpp
 +++ b/src/gpu/xenos/host/vulkan/vulkan_mem_alloc.cpp
 @@ -84,6 +84,10 @@ VmaAllocator CreateVMAAllocator(const VulkanDevice* const vulkan_device,
@@ -3405,25 +3405,26 @@ index 7bce961..8f5eaf2 100644
    allocator_create_info.instance = vulkan_instance->GetInstance();
    allocator_create_info.vulkanApiVersion = vulkan_device->GetProperties().apiVersion;
 +#if defined(__SWITCH__)
-+  // BUILD_V41 (skate3-nx2 f7d808a): 64 MB VMA blocks so evicted texture cache memory returns to Horizon OS.
++  // BUILD_V42 (skate3-nx2 f7d808a): 64 MB VMA blocks so evicted texture cache memory returns to Horizon OS.
 +  allocator_create_info.preferredLargeHeapBlockSize = 64u * 1024u * 1024u;
 +#endif
    VmaAllocator allocator;
    if (vmaCreateAllocator(&allocator_create_info, &allocator) != VK_SUCCESS) {
      REXUI_FAIL(VK_NULL_HANDLE, "Failed to create a Vulkan Memory Allocator instance");
 diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
-index eab5887..5952d64 100644
+index eab5887..1aa5d51 100644
 --- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
 +++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
-@@ -1,3 +1,7 @@
+@@ -1,3 +1,8 @@
 +#if defined(__SWITCH__)
 +#include <switch.h>
++extern "C" int Switch2FpsHudVisible(void);
 +#endif
 +extern "C" void BootTrace(const char* fmt, ...);
  /**
   ******************************************************************************
   * Xenia : Xbox 360 Emulator Research Project                                 *
-@@ -36,6 +40,23 @@
+@@ -36,6 +41,23 @@
  
  #include "gpu/xenos/host/present_policy.h"
  
@@ -3447,7 +3448,7 @@ index eab5887..5952d64 100644
  namespace rex {
  namespace gpu {
  namespace vulkan {
-@@ -161,6 +182,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
+@@ -161,6 +183,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
    if (instance_extensions.ext_EXT_metal_surface) {
      type_flags |= gpu::Surface::kTypeFlagCAMetalLayer;
    }
@@ -3459,7 +3460,7 @@ index eab5887..5952d64 100644
  #endif
    return type_flags;
  }
-@@ -334,6 +360,22 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+@@ -334,6 +361,22 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
          vulkan_surface_create_result = ifn.vkCreateMetalSurfaceEXT(
              instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
        } break;
@@ -3482,7 +3483,7 @@ index eab5887..5952d64 100644
  #endif
        default:
          REX_UNHANDLED_CASE(surface_type);
-@@ -804,6 +846,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -804,6 +847,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
    const auto has_present_mode = [&present_modes](VkPresentModeKHR mode) {
      return std::find(present_modes.cbegin(), present_modes.cend(), mode) != present_modes.cend();
    };
@@ -3493,7 +3494,7 @@ index eab5887..5952d64 100644
    switch (ChooseVulkanPresentMode(
        vsync,
        {settings.allow_present_mode_immediate.Get() &&
-@@ -824,6 +870,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -824,6 +871,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
        swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
        break;
    }
@@ -3501,12 +3502,12 @@ index eab5887..5952d64 100644
    swapchain_create_info.clipped = VK_TRUE;
    swapchain_create_info.oldSwapchain = old_swapchain;
    VkSwapchainKHR swapchain;
-@@ -837,6 +884,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+@@ -837,6 +885,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
        static_cast<u32>(swapchain_create_info.imageFormat),
        static_cast<u32>(swapchain_create_info.imageColorSpace),
        static_cast<u32>(swapchain_create_info.presentMode));
 +#if REX_PLATFORM_SWITCH2
-+  BootTrace("[boot] BUILD_V41 VulkanPresenter: Created %ux%u swapchain format=%u colorSpace=%u mode=%u",
++  BootTrace("[boot] BUILD_V42 VulkanPresenter: Created %ux%u swapchain format=%u colorSpace=%u mode=%u",
 +            swapchain_create_info.imageExtent.width, swapchain_create_info.imageExtent.height,
 +            static_cast<u32>(swapchain_create_info.imageFormat),
 +            static_cast<u32>(swapchain_create_info.imageColorSpace),
@@ -3515,7 +3516,7 @@ index eab5887..5952d64 100644
  
    present_queue_family_out = queue_family_index_present;
    image_format_out = swapchain_create_info.imageFormat;
-@@ -956,6 +1010,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+@@ -956,6 +1011,9 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
  }
  
  Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
@@ -3525,13 +3526,14 @@ index eab5887..5952d64 100644
    u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
    u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
    if (current_paint_submission_index >= paint_submission_count) {
-@@ -1309,6 +1366,124 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+@@ -1309,6 +1367,125 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
      ExecuteOverlayLayersFromUIThread(ui_draw_context);
    }
  
 +#if defined(__SWITCH__)
-+  // BUILD_V41: lightweight on-screen FPS counter drawn with vkCmdClearAttachments (zero shaders/ImGui).
-+  {
++  // BUILD_V42: lightweight on-screen FPS counter drawn with vkCmdClearAttachments (zero shaders/ImGui).
++  // BUILD_V42 final: hidden by default, toggled with L + R + Plus (see switch2_input_driver.cpp).
++  if (Switch2FpsHudVisible()) {
 +    static uint64_t s_fps_win_tick = 0;
 +    static uint32_t s_fps_frames = 0;
 +    static uint32_t s_fps_x10 = 0;
@@ -3650,7 +3652,7 @@ index eab5887..5952d64 100644
    dfn.vkCmdEndRenderPass(draw_command_buffer);
  
    dfn.vkEndCommandBuffer(draw_command_buffer);
-@@ -1389,6 +1564,23 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+@@ -1389,6 +1566,23 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
          vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
      present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
    }
@@ -3664,7 +3666,7 @@ index eab5887..5952d64 100644
 +    }
 +    if (present_count == 1 || present_count == 2 || present_count == 10 || present_count == 60 ||
 +        (present_count % 300) == 0 || present_result != VK_SUCCESS) {
-+      BootTrace("[boot] BUILD_V41 Present #%u vkQueuePresentKHR=%d has_guest_img=%d (total_guest=%u) extent=%ux%u",
++      BootTrace("[boot] BUILD_V42 Present #%u vkQueuePresentKHR=%d has_guest_img=%d (total_guest=%u) extent=%ux%u",
 +                present_count, static_cast<int>(present_result), guest_output_image ? 1 : 0,
 +                guest_img_count, paint_context_.swapchain_extent.width,
 +                paint_context_.swapchain_extent.height);
@@ -3689,7 +3691,7 @@ index d4ef9a5..60bc2a3 100644
                "Render target implementation path, empty uses host framebuffers",
                Allowed("", "fbo", "fsi"), kInitOnly);
 diff --git a/src/gpu/xenos/pipeline/render_target/cache.cpp b/src/gpu/xenos/pipeline/render_target/cache.cpp
-index 4f14f18..5b8eae4 100644
+index 4f14f18..0267366 100644
 --- a/src/gpu/xenos/pipeline/render_target/cache.cpp
 +++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
 @@ -27,6 +27,10 @@
@@ -3708,7 +3710,7 @@ index 4f14f18..5b8eae4 100644
    }
  
 +#if defined(__SWITCH__)
-+  // BUILD_V41 (skate3-nx2 742b8eb): skip EDRAM ownership-transfer copies when the triggering draw
++  // BUILD_V42 (skate3-nx2 742b8eb): skip EDRAM ownership-transfer copies when the triggering draw
 +  // is a full-target quad/rect that unconditionally overwrites the covered tiles.
 +  {
 +    bool any_transfers = false;
@@ -4017,17 +4019,17 @@ index d4fc73f..caf178e 100644
                          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
                          "has \"invalid\" type! This is incorrect behavior, but you can try "
 diff --git a/src/gpu/xenos/pipeline/texture/cache.h b/src/gpu/xenos/pipeline/texture/cache.h
-index 8f9ea28..93e0ca2 100644
+index 8f9ea28..a8f07e4 100644
 --- a/src/gpu/xenos/pipeline/texture/cache.h
 +++ b/src/gpu/xenos/pipeline/texture/cache.h
 @@ -211,6 +211,12 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
      }
      void UpdateAndWatch(const ScopeGuard& watch_lock);
  
-+    // BUILD_V41: Cleanly unwatches and marks base/mips outdated under watch_lock.
++    // BUILD_V42: Cleanly unwatches and marks base/mips outdated under watch_lock.
 +    void MakeOutdated(const ScopeGuard& watch_lock, bool invalidate_base, bool invalidate_mips);
 +
-+    // BUILD_V41: True if the host image holds newer GPU-resolved data than guest RAM.
++    // BUILD_V42: True if the host image holds newer GPU-resolved data than guest RAM.
 +    virtual bool IsResolveMemoryStale() const { return false; }
 +
      void WatchCallback(bool is_mip);
@@ -4152,13 +4154,13 @@ index 0000000..35bc5b0
 +}
 diff --git a/src/gpu/xenos/shaders/texture_resolve_depth.ps.glsl b/src/gpu/xenos/shaders/texture_resolve_depth.ps.glsl
 new file mode 100644
-index 0000000..57d12d6
+index 0000000..1f177d8
 --- /dev/null
 +++ b/src/gpu/xenos/shaders/texture_resolve_depth.ps.glsl
 @@ -0,0 +1,63 @@
 +#version 450
 +#extension GL_EXT_samplerless_texture_functions : require
-+// BUILD_V41: Writes a host 24-bit unorm (kD24S8) or 20e4 float (kD24FS8) depth render target
++// BUILD_V42: Writes a host 24-bit unorm (kD24S8) or 20e4 float (kD24FS8) depth render target
 +// into the R32_SFLOAT texture a depth resolve targets.
 +layout(set = 0, binding = 0) uniform texture2D xe_resolve_source;
 +layout(push_constant) uniform XeTextureResolveConstants {
@@ -4393,11 +4395,11 @@ index 0000000..c49cec8
 +};
 diff --git a/src/gpu/xenos/shaders/vulkan_spirv/texture_resolve_depth_ps.h b/src/gpu/xenos/shaders/vulkan_spirv/texture_resolve_depth_ps.h
 new file mode 100644
-index 0000000..97a33d2
+index 0000000..aa35c27
 --- /dev/null
 +++ b/src/gpu/xenos/shaders/vulkan_spirv/texture_resolve_depth_ps.h
 @@ -0,0 +1,152 @@
-+// BUILD_V41: texture_resolve_depth_ps (kD24S8 + kD24FS8 20e4, spirv-val verified)
++// BUILD_V42: texture_resolve_depth_ps (kD24S8 + kD24FS8 20e4, spirv-val verified)
 +#include <rex/types.h>
 +
 +const u32 kTextureResolveDepthPS[] = {
@@ -4604,7 +4606,7 @@ index 0000000..ae2619e
 +    0x0000001E, 0x0003003E, 0x0000002A, 0x00000028, 0x000100FD, 0x00010038,
 +};
 diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
-index 05ec0ff..ed3d585 100644
+index 05ec0ff..0357959 100644
 --- a/src/gpu/xenos/shared_memory.cpp
 +++ b/src/gpu/xenos/shared_memory.cpp
 @@ -14,10 +14,16 @@
@@ -4783,7 +4785,7 @@ index 05ec0ff..ed3d585 100644
 +    return 0;
 +  }
 +  length = std::min(length, kBufferSize - start);
-+  // BUILD_V41: allow_invalid=true so TextureCache::RevalidateTexture still detects CPU writes
++  // BUILD_V42: allow_invalid=true so TextureCache::RevalidateTexture still detects CPU writes
 +  // to .usm video / dynamic textures even when clear_memory_page_state=true clears valid at frame end.
 +  return RevalidateGuestPages(start >> page_size_log2_, (start + length - 1) >> page_size_log2_,
 +                              force, /*allow_invalid=*/true);
@@ -4808,7 +4810,7 @@ index 05ec0ff..ed3d585 100644
      return true;
    }
  
-+  // BUILD_V41: when clear_memory_page_state=true clears valid bits each frame, skip re-uploading
++  // BUILD_V42: when clear_memory_page_state=true clears valid bits each frame, skip re-uploading
 +  // 4 KB pages whose XXH3-64 hash matches what is already resident in VRAM (zero memcpy, zero GPU
 +  // copy, zero latency on any actually modified byte).
 +  if (revalidate_enabled_ && !page_check_ms_.empty()) {
@@ -4859,7 +4861,7 @@ index 05ec0ff..ed3d585 100644
    }
    const std::pair<u32, u32> range(start, length);
 -  return UploadMergedRanges(&range, 1, 1);
-+  // BUILD_V41: force immediate XXH3 check for small dynamic vertex/index ranges (<= 64 KB)
++  // BUILD_V42: force immediate XXH3 check for small dynamic vertex/index ranges (<= 64 KB)
 +  // so ring-buffered UI/text quads never render stale/blinking vertices.
 +  return UploadMergedRanges(&range, 1, 1, length <= (64u * 1024u));
  }
@@ -4929,7 +4931,7 @@ index a6ea253..1f292f7 100644
    std::vector<u64> host_gpu_memory_sparse_allocated_;
    u32 host_gpu_memory_sparse_allocations_ = 0;
 diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
-index b71d83f..9ca8290 100644
+index b71d83f..adb24c7 100644
 --- a/src/gpu/xenos/vulkan/command_processor.cpp
 +++ b/src/gpu/xenos/vulkan/command_processor.cpp
 @@ -1,3 +1,24 @@
@@ -5049,7 +5051,7 @@ index b71d83f..9ca8290 100644
 +      gpu_bucket_pool_ = VK_NULL_HANDLE;
 +    }
 +#if defined(__SWITCH__)
-+    BootTrace("[boot] BUILD_V41 GPUT_INIT: pool=%p bpool=%p valid_bits=%u period=%.2f",
++    BootTrace("[boot] BUILD_V42 GPUT_INIT: pool=%p bpool=%p valid_bits=%u period=%.2f",
 +              reinterpret_cast<void*>(gpu_timing_pool_), reinterpret_cast<void*>(gpu_bucket_pool_),
 +              queues[family].timestampValidBits, static_cast<double>(gpu_timestamp_period_));
 +#endif
@@ -5132,7 +5134,7 @@ index b71d83f..9ca8290 100644
 +          const f64 sub_ms = static_cast<f64>(slot.sub_duration_ns) * to_ms;
 +          const f64 oth_ms = (sub_ms > sum_ms) ? (sub_ms - sum_ms) : 0.0;
 +          if (sub_ms >= 1.0 || sum_ms >= 1.0) {
-+            BootTrace("[boot] BUILD_V41 GPU_PROF_CAT: sub=%llu pairs=%u/%u(ovf=%u) sub=%.2fms sum=%.2fms other=%.2fms drw=%.2f(%u) xfr=%.2f(%u) rfast=%.2f(%u) rfb=%.2f(%u) clr=%.2f(%u) rcopy=%.2f(%u) tex=%.2f(%u)",
++            BootTrace("[boot] BUILD_V42 GPU_PROF_CAT: sub=%llu pairs=%u/%u(ovf=%u) sub=%.2fms sum=%.2fms other=%.2fms drw=%.2f(%u) xfr=%.2f(%u) rfast=%.2f(%u) rfb=%.2f(%u) clr=%.2f(%u) rcopy=%.2f(%u) tex=%.2f(%u)",
 +                      static_cast<unsigned long long>(slot.submission), slot.pair_count,
 +                      kGpuBucketMaxPairs, slot.overflow_count, sub_ms, sum_ms, oth_ms,
 +                      bns[0] * to_ms, bcnt[0], bns[1] * to_ms, bcnt[1],
@@ -5153,7 +5155,7 @@ index b71d83f..9ca8290 100644
 +                std::swap(evs[i], evs[best]);
 +              }
 +              const EventSample& e = evs[i];
-+              BootTrace("[boot] BUILD_V41 GPU_PROF_TOP #%u: %s dt=%.2fms %ux%u msaa=%u fmt=%u n=%u ps=0x%08x",
++              BootTrace("[boot] BUILD_V42 GPU_PROF_TOP #%u: %s dt=%.2fms %ux%u msaa=%u fmt=%u n=%u ps=0x%08x",
 +                        i + 1, kBucketNames[e.m.bucket], static_cast<f64>(e.dt_ns) * to_ms,
 +                        e.m.w, e.m.h, e.m.msaa, e.m.fmt, e.m.count, e.m.ps_hash);
 +            }
@@ -5235,7 +5237,7 @@ index b71d83f..9ca8290 100644
        guest_shader_stages;
 +  constants_push_descriptors_used_ = vulkan_device->GetExtensions().ext_KHR_push_descriptor;
 +#if defined(__SWITCH__)
-+  BootTrace("[boot] BUILD_V41 PUSH_DESC: constants_push_descriptors_used=%d",
++  BootTrace("[boot] BUILD_V42 PUSH_DESC: constants_push_descriptors_used=%d",
 +            constants_push_descriptors_used_ ? 1 : 0);
 +#endif
    descriptor_set_layout_create_info.bindingCount =
@@ -5344,7 +5346,7 @@ index b71d83f..9ca8290 100644
 +        }
 +      }
 +    }
-+    BootTrace("[boot] BUILD_V41 GPU: IssueSwap #%u fb=0x%08X %ux%u out=%ux%u fmt=%u refresh=%d(tot=%u) skip=%u draws=%llu resolves=%llu pipes=%llu/%llu reval=%llu uploads=%llu fb_nz=%u/256 fb_w=0x%08X",
++    BootTrace("[boot] BUILD_V42 GPU: IssueSwap #%u fb=0x%08X %ux%u out=%ux%u fmt=%u refresh=%d(tot=%u) skip=%u draws=%llu resolves=%llu pipes=%llu/%llu reval=%llu uploads=%llu fb_nz=%u/256 fb_w=0x%08X",
 +              swap_count, frontbuffer_ptr, frontbuffer_width, frontbuffer_height,
 +              guest_output_width, guest_output_height, static_cast<unsigned>(frontbuffer_format),
 +              refresh_ok ? 1 : 0, refreshed_count, skipped_async_count,
@@ -5382,7 +5384,7 @@ index b71d83f..9ca8290 100644
    EndSubmission(true);
 +
 +#if REX_PLATFORM_SWITCH2
-+  // BUILD_V41: 30 FPS frame pacer (target 33.000 ms between presents). Uses steady_clock.
++  // BUILD_V42: 30 FPS frame pacer (target 33.000 ms between presents). Uses steady_clock.
 +  // Sleeps coarsely while > 1.5 ms remain, then spins the last ~1 ms. If a frame overruns the
 +  // deadline, the schedule restarts from now (no catch-up bursts). Only delays presentation on the
 +  // GPU command thread; guest time is real delta time, so game speed is unchanged.
@@ -5394,7 +5396,7 @@ index b71d83f..9ca8290 100644
 +    static bool s_pacer_logged = false;
 +    if (!s_pacer_logged) {
 +      s_pacer_logged = true;
-+      BootTrace("[boot] BUILD_V41 PACER: pacer=30 target=33.000ms");
++      BootTrace("[boot] BUILD_V42 PACER: pacer=30 target=33.000ms");
 +    }
 +    const PacerClock::time_point now = PacerClock::now();
 +    if (!s_pacer_started) {
@@ -5518,7 +5520,7 @@ index b71d83f..9ca8290 100644
    // The pipeline needs the render target cache render pass and translates the shaders.
    VkPipeline pipeline;
    void* pipeline_handle = nullptr;
-+  // BUILD_V41: omit fragment shader stage on strictly depth-only draws (no color writes,
++  // BUILD_V42: omit fragment shader stage on strictly depth-only draws (no color writes,
 +  // no OpKill/discard, no oDepth, no memexport, no alpha-test, no float24 depth modifiers).
 +  if (pixel_shader_translation && normalized_color_mask == 0 && !memexport_used_pixel &&
 +      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
@@ -6006,7 +6008,7 @@ index b71d83f..9ca8290 100644
        descriptor_sets_needed & ~current_graphics_descriptor_sets_bound_up_to_date_;
    u32 descriptor_set_index;
 diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
-index 4285f28..5d9719a 100644
+index 4285f28..d79836b 100644
 --- a/src/gpu/xenos/vulkan/command_processor.h
 +++ b/src/gpu/xenos/vulkan/command_processor.h
 @@ -132,6 +132,8 @@ class VulkanCommandProcessor : public CommandProcessor {
@@ -6030,7 +6032,7 @@ index 4285f28..5d9719a 100644
     * pipeline barriers that are not part of it. The submission must be open.
     */
    void EndRenderPass();
-+  // BUILD_V41: 1-in-16 frame Vulkan GPU timestamp bucket profiler (0=drw, 1=xfr, 2=rf, 3=rfb, 4=clr).
++  // BUILD_V42: 1-in-16 frame Vulkan GPU timestamp bucket profiler (0=drw, 1=xfr, 2=rf, 3=rfb, 4=clr).
 +  void BeginGpuBucket(u32 bucket, u16 w = 0, u16 h = 0, u8 msaa = 0, u16 fmt = 0, u32 count = 0);
 +  void NoteGpuBucketDraw(u32 ps_hash);
 +  void EndGpuBucket(u32 bucket);
@@ -6314,7 +6316,7 @@ index 23552ca..1263d82 100644
      u32 first_query;
 diff --git a/src/gpu/xenos/vulkan/direct_resolve_fast32_depth_float24_spv.h b/src/gpu/xenos/vulkan/direct_resolve_fast32_depth_float24_spv.h
 new file mode 100644
-index 0000000..32b6a51
+index 0000000..bbee355
 --- /dev/null
 +++ b/src/gpu/xenos/vulkan/direct_resolve_fast32_depth_float24_spv.h
 @@ -0,0 +1,318 @@
@@ -6322,7 +6324,7 @@ index 0000000..32b6a51
 +#include <cstdint>
 +#include <cstddef>
 +
-+// BUILD_V41: Bit-exact DirectResolveFast32 for kD24FS8 (20e4 float depth + 8-bit stencil, spirv-val verified).
++// BUILD_V42: Bit-exact DirectResolveFast32 for kD24FS8 (20e4 float depth + 8-bit stencil, spirv-val verified).
 +namespace rex::gpu::vulkan::direct_resolve_fast32_depth_float24_spv {
 +static constexpr uint32_t kDepth1xFloat24[] = {
 +    0x07230203u, 0x00010300u, 0x0008000bu, 0x000001a1u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
@@ -8445,7 +8447,7 @@ index 0000000..2dc49ea
 +}  // namespace rex::gpu::vulkan::direct_resolve_fast32_spv
 diff --git a/src/gpu/xenos/vulkan/direct_resolve_full64_spv.h b/src/gpu/xenos/vulkan/direct_resolve_full64_spv.h
 new file mode 100644
-index 0000000..dcc303a
+index 0000000..fd1cbc3
 --- /dev/null
 +++ b/src/gpu/xenos/vulkan/direct_resolve_full64_spv.h
 @@ -0,0 +1,1353 @@
@@ -8453,7 +8455,7 @@ index 0000000..dcc303a
 +#include <cstdint>
 +#include <cstddef>
 +
-+// BUILD_V41: Precompiled, spirv-val verified SPIR-V for bit-exact direct kFull64bpp resolve
++// BUILD_V42: Precompiled, spirv-val verified SPIR-V for bit-exact direct kFull64bpp resolve
 +// (k_2_10_10_10_FLOAT 1x/4x, k_16_16_16_16 1x, k_16_16_16_16_FLOAT 1x -> 64bpp tiled).
 +namespace rex::gpu::vulkan::direct_resolve_full64_spv {
 +static constexpr uint32_t kColor1xFloat[] = {
@@ -9804,7 +9806,7 @@ index 0000000..dcc303a
 +}  // namespace rex::gpu::vulkan::direct_resolve_full64_spv
 diff --git a/src/gpu/xenos/vulkan/direct_resolve_full8_spv.h b/src/gpu/xenos/vulkan/direct_resolve_full8_spv.h
 new file mode 100644
-index 0000000..83fef34
+index 0000000..18d2dd6
 --- /dev/null
 +++ b/src/gpu/xenos/vulkan/direct_resolve_full8_spv.h
 @@ -0,0 +1,303 @@
@@ -9812,7 +9814,7 @@ index 0000000..83fef34
 +#include <cstdint>
 +#include <cstddef>
 +
-+// BUILD_V41: Bit-exact DirectResolveFull8 for k_8_8_8_8/k_8_8_8_8_GAMMA 1x MSAA -> k_8 8bpp tiled (spirv-val verified).
++// BUILD_V42: Bit-exact DirectResolveFull8 for k_8_8_8_8/k_8_8_8_8_GAMMA 1x MSAA -> k_8 8bpp tiled (spirv-val verified).
 +namespace rex::gpu::vulkan::direct_resolve_full8_spv {
 +static constexpr uint32_t kColor1x[] = {
 +    0x07230203u, 0x00010300u, 0x0008000bu, 0x00000192u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
@@ -10113,13 +10115,13 @@ index 0000000..83fef34
 +}  // namespace rex::gpu::vulkan::direct_resolve_full8_spv
 diff --git a/src/gpu/xenos/vulkan/flush_resolve_texture_spv.h b/src/gpu/xenos/vulkan/flush_resolve_texture_spv.h
 new file mode 100644
-index 0000000..3c16e11
+index 0000000..661d569
 --- /dev/null
 +++ b/src/gpu/xenos/vulkan/flush_resolve_texture_spv.h
 @@ -0,0 +1,434 @@
 +#pragma once
 +#include <cstdint>
-+// BUILD_V41: On-demand stale resolve_to_texture flush compute shader (modes 0..9, spirv-val verified)
++// BUILD_V42: On-demand stale resolve_to_texture flush compute shader (modes 0..9, spirv-val verified)
 +namespace rex::gpu::vulkan::flush_resolve_texture_spv {
 +static constexpr uint32_t kShader[] = {
 +    0x07230203u, 0x00010500u, 0x0008000Bu, 0x00000254u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000Bu,
@@ -10552,7 +10554,7 @@ index 0000000..3c16e11
 +};
 +}  // namespace rex::gpu::vulkan::flush_resolve_texture_spv
 diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
-index 751f808..74a3902 100644
+index 751f808..757d39b 100644
 --- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
 +++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
 @@ -1,3 +1,4 @@
@@ -10650,7 +10652,7 @@ index 751f808..74a3902 100644
                        ? creation_arguments.pixel_shader->GetShader().GetUcodeDataHash()
                        : 0;
 +    if (fail_n <= 20) {
-+      BootTrace("[boot] BUILD_V41 GPU: vkCreateGraphicsPipelines FAILED #%llu rc=%d vs=%016llX ps=%016llX topo=%u rp=0x%08X dyn=%u",
++      BootTrace("[boot] BUILD_V42 GPU: vkCreateGraphicsPipelines FAILED #%llu rc=%d vs=%016llX ps=%016llX topo=%u rp=0x%08X dyn=%u",
 +                static_cast<unsigned long long>(fail_n), static_cast<int>(create_result),
 +                static_cast<unsigned long long>(creation_arguments.vertex_shader->GetShader().GetUcodeDataHash()),
 +                static_cast<unsigned long long>(ps_hash),
@@ -10716,7 +10718,7 @@ index c052436..55f845c 100644
  
  }  // namespace rex::gpu::vulkan
 diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
-index fc283ce..f42d21c 100644
+index fc283ce..0a22807 100644
 --- a/src/gpu/xenos/vulkan/render_target_cache.cpp
 +++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
 @@ -41,6 +41,19 @@
@@ -10754,7 +10756,7 @@ index fc283ce..f42d21c 100644
    if (path_ == Path::kHostRenderTargets) {
      gamma_render_target_as_unorm16_ = gamma_render_target_as_unorm16_requested;
 +#if defined(__SWITCH__)
-+    BootTrace("[boot] BUILD_V41 RTC: path=%s stencil_export=%d depth_unorm24=%d gamma_unorm16=%d dyn_render=%d",
++    BootTrace("[boot] BUILD_V42 RTC: path=%s stencil_export=%d depth_unorm24=%d gamma_unorm16=%d dyn_render=%d",
 +              path_ == Path::kHostRenderTargets ? "fbo" : "fsi",
 +              vulkan_device->GetExtensions().ext_EXT_shader_stencil_export ? 1 : 0,
 +              depth_unorm24_vulkan_format_supported_ ? 1 : 0,
@@ -10837,7 +10839,7 @@ index fc283ce..f42d21c 100644
 +        // The destination memory is not written, and no texture is invalidated.
 +        copied = true;
 +      } else {
-+      // BUILD_V41: Before writing shared_memory via fallback resolve, flush any partially-overlapping
++      // BUILD_V42: Before writing shared_memory via fallback resolve, flush any partially-overlapping
 +      // stale resolve_to_texture destinations and clear fully-overwritten ones.
 +      texture_cache.FlushStaleResolveTexturesOverlapping(resolve_info.copy_dest_extent_start,
 +                                                         resolve_info.copy_dest_extent_length,
@@ -11025,7 +11027,7 @@ index fc283ce..f42d21c 100644
                  dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
                  nullptr, resolve_clear_rectangle);
 +#if defined(__SWITCH__)
-+            // BUILD_V41 (skate3-nx2): keep stencil clear, skip the 8 per-bit full-screen stencil draws.
++            // BUILD_V42 (skate3-nx2): keep stencil clear, skip the 8 per-bit full-screen stencil draws.
 +            continue;
 +#endif
            } else {
@@ -11207,7 +11209,7 @@ index fc283ce..f42d21c 100644
 +      static u32 s_depth_fmt_miss = 0;
 +      if (s_depth_fmt_miss < 8) {
 +        ++s_depth_fmt_miss;
-+        BootTrace("[boot] BUILD_V41 R2T_DEPTH_FMT_MISS #%u: src=%u dst=%u %ux%u",
++        BootTrace("[boot] BUILD_V42 R2T_DEPTH_FMT_MISS #%u: src=%u dst=%u %ux%u",
 +                  s_depth_fmt_miss, edram_info.format,
 +                  static_cast<u32>(dest_info.copy_dest_format),
 +                  resolve_info.coordinate_info.width_div_8 << xenos::kResolveAlignmentPixelsLog2,
@@ -11229,7 +11231,7 @@ index fc283ce..f42d21c 100644
 +      static u32 s_fmt_miss_log = 0;
 +      if (s_fmt_miss_log < 16) {
 +        ++s_fmt_miss_log;
-+        BootTrace("[boot] BUILD_V41 R2T_FMT_MISS #%u: depth=%d src=%u dst=%u %ux%u exp=%d num=%u swap=%u",
++        BootTrace("[boot] BUILD_V42 R2T_FMT_MISS #%u: depth=%d src=%u dst=%u %ux%u exp=%d num=%u swap=%u",
 +                  s_fmt_miss_log, is_depth ? 1 : 0, edram_info.format,
 +                  static_cast<u32>(dest_info.copy_dest_format),
 +                  resolve_info.coordinate_info.width_div_8 << xenos::kResolveAlignmentPixelsLog2,
@@ -11325,7 +11327,7 @@ index fc283ce..f42d21c 100644
 +  u32 dest_y = resolve_info.copy_dest_coordinate_info.offset_y_div_8
 +               << xenos::kResolveAlignmentPixelsLog2;
 +
-+  // BUILD_V41: safe non-HDR 8-bit resolves may use the V37 overlap-allowed lookup (speed);
++  // BUILD_V42: safe non-HDR 8-bit resolves may use the V37 overlap-allowed lookup (speed);
 +  // everything else (HDR/float/16-bit/gamma/depth/exp_bias != 0/signed) keeps the strict V34/V38
 +  // non-overlapping lookup that fixed the lighting.
 +  const bool safe_non_hdr_8bit =
@@ -11461,18 +11463,18 @@ index fc283ce..f42d21c 100644
 +  u32 draw_height = std::min(height, dest.height - dest_y);
 +  bool full_overwrite =
 +      !dest_x && !dest_y && draw_width == dest.width && draw_height == dest.height;
-+  // BUILD_V41: Require full overwrite so no partial stale sub-region can ever exist.
++  // BUILD_V42: Require full overwrite so no partial stale sub-region can ever exist.
 +  if (!full_overwrite) {
 +    return note_miss(4);
 +  }
 +
-+  // BUILD_V41 CRITICAL FIX #1: End the active guest render pass / dynamic rendering BEFORE
++  // BUILD_V42 CRITICAL FIX #1: End the active guest render pass / dynamic rendering BEFORE
 +  // any resolve-to-texture barriers, vkCmdCopyImage, or CmdVkBeginRenderPass!
 +  command_processor_.EndRenderPass();
 +
-+  // BUILD_V41: suit fix - no deferred-clear flush here (V34/V37 behaviour, suit was clean).
++  // BUILD_V42: suit fix - no deferred-clear flush here (V34/V37 behaviour, suit was clean).
 +  if (safe_non_hdr_8bit) {
-+    // BUILD_V41: keep overlapping textures coherent with this resolve destination.
++    // BUILD_V42: keep overlapping textures coherent with this resolve destination.
 +    texture_cache.InvalidateOverlappingForResolveDestination(
 +        dest, resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length);
 +  }
@@ -11491,7 +11493,7 @@ index fc283ce..f42d21c 100644
 +  flush_info.endian = static_cast<u32>(dest.endianness);
 +  flush_info.round_f24 = IsDepthFloat24Rounded() ? 1u : 0u;
 +
-+  // BUILD_V41: Zero-shader vkCmdCopyImage fast path when source and destination VkFormats match,
++  // BUILD_V42: Zero-shader vkCmdCopyImage fast path when source and destination VkFormats match,
 +  // no scaling/swizzle/half-pixel-repeat is needed, and bounds are within source_rt.
 +  const bool identity_channels =
 +      (channel_order[0] == 0 && channel_order[1] == 1 && channel_order[2] == 2 &&
@@ -11509,7 +11511,7 @@ index fc283ce..f42d21c 100644
 +    static u32 s_copy_miss = 0;
 +    if (s_copy_miss < 8) {
 +      ++s_copy_miss;
-+      BootTrace("[boot] BUILD_V41 R2T_COPY_MISS #%u: src=%u dst=%u %ux%u ch=%u,%u,%u,%u scale=%.2f swap=%u",
++      BootTrace("[boot] BUILD_V42 R2T_COPY_MISS #%u: src=%u dst=%u %ux%u ch=%u,%u,%u,%u scale=%.2f swap=%u",
 +                s_copy_miss, static_cast<u32>(source_color_format), static_cast<u32>(dest_format),
 +                draw_width, draw_height, channel_order[0], channel_order[1], channel_order[2],
 +                channel_order[3], scale, static_cast<u32>(dest_info.copy_dest_swap));
@@ -11683,7 +11685,7 @@ index fc283ce..f42d21c 100644
 +      direct_resolve_fast32_depth_float24_spv::kDepth1xFloat24,
 +      sizeof(direct_resolve_fast32_depth_float24_spv::kDepth1xFloat24));
 +#if defined(__SWITCH__)
-+  BootTrace("[boot] BUILD_V41 DIRECT_RESOLVE_D24F_INIT: pipeline=%p",
++  BootTrace("[boot] BUILD_V42 DIRECT_RESOLVE_D24F_INIT: pipeline=%p",
 +            reinterpret_cast<void*>(direct_resolve_fast32_depth_float24_pipeline_));
 +#endif
 +  return direct_resolve_fast32_depth_float24_pipeline_;
@@ -11701,7 +11703,7 @@ index fc283ce..f42d21c 100644
 +      command_processor_.GetVulkanDevice(), direct_resolve_pipeline_layout_color_,
 +      direct_resolve_full8_spv::kColor1x, sizeof(direct_resolve_full8_spv::kColor1x));
 +#if defined(__SWITCH__)
-+  BootTrace("[boot] BUILD_V41 DIRECT_RESOLVE_8_INIT: pipeline=%p",
++  BootTrace("[boot] BUILD_V42 DIRECT_RESOLVE_8_INIT: pipeline=%p",
 +            reinterpret_cast<void*>(direct_resolve_full8_pipeline_));
 +#endif
 +  return direct_resolve_full8_pipeline_;
@@ -11742,7 +11744,7 @@ index fc283ce..f42d21c 100644
 +      command_processor_.GetVulkanDevice(), direct_resolve_pipeline_layout_color_, spv_data,
 +      spv_bytes);
 +#if defined(__SWITCH__)
-+  BootTrace("[boot] BUILD_V41 DIRECT_RESOLVE_64_INIT: variant=%u pipeline=%p", variant_index,
++  BootTrace("[boot] BUILD_V42 DIRECT_RESOLVE_64_INIT: variant=%u pipeline=%p", variant_index,
 +            reinterpret_cast<void*>(pipeline));
 +#endif
 +  return pipeline;
@@ -11765,7 +11767,7 @@ index fc283ce..f42d21c 100644
 +#if defined(__SWITCH__)
 +    static u32 s_fb_logs = 0;
 +    if (++s_fb_logs <= 8) {
-+      BootTrace("[boot] BUILD_V41 DR_FB #%u (%s): cs=%u depth=%d msaa=%u fmt=%u dst_fmt=%u",
++      BootTrace("[boot] BUILD_V42 DR_FB #%u (%s): cs=%u depth=%d msaa=%u fmt=%u dst_fmt=%u",
 +                s_fb_logs, why, static_cast<u32>(copy_shader), is_depth_copy ? 1 : 0,
 +                static_cast<u32>(source_edram_info.msaa_samples),
 +                static_cast<u32>(source_edram_info.format),
@@ -11808,7 +11810,7 @@ index fc283ce..f42d21c 100644
 +      return false;
 +    }
 +  } else {
-+    // BUILD_V41: bit-exact direct resolve for kFull64bpp (cs=7) color targets.
++    // BUILD_V42: bit-exact direct resolve for kFull64bpp (cs=7) color targets.
 +    const xenos::TextureFormat dst_fmt = static_cast<xenos::TextureFormat>(resolve_info.copy_dest_info.copy_dest_format);
 +    if (dst_fmt != xenos::TextureFormat::k_16_16_16_16 &&
 +        dst_fmt != xenos::TextureFormat::k_16_16_16_16_FLOAT &&
@@ -11965,7 +11967,7 @@ index fc283ce..f42d21c 100644
 +#if defined(__SWITCH__)
 +        static u32 s_f64_fb = 0;
 +        if (++s_f64_fb <= 8) {
-+          BootTrace("[boot] BUILD_V41 DR_FB64 #%u: src_fmt=%u src_msaa=%u rt_fmt=%u rt_msaa=%u rt_d=%u",
++          BootTrace("[boot] BUILD_V42 DR_FB64 #%u: src_fmt=%u src_msaa=%u rt_fmt=%u rt_msaa=%u rt_d=%u",
 +                    s_f64_fb, source_edram_info.format,
 +                    static_cast<u32>(source_edram_info.msaa_samples),
 +                    static_cast<u32>(rt_key.GetColorFormat()),
@@ -12120,7 +12122,7 @@ index fc283ce..f42d21c 100644
 +#if defined(__SWITCH__)
 +      static u32 s_dr64_logs = 0;
 +      if (++s_dr64_logs <= 8) {
-+        BootTrace("[boot] BUILD_V41 DIRECT_RESOLVE_64 #%u: msaa=%u fmt=%u dst_fmt=%u var=%u case=%u %ux%u rects=%zu",
++        BootTrace("[boot] BUILD_V42 DIRECT_RESOLVE_64 #%u: msaa=%u fmt=%u dst_fmt=%u var=%u case=%u %ux%u rects=%zu",
 +                  s_dr64_logs, static_cast<u32>(rt_key.msaa_samples),
 +                  static_cast<u32>(rt_key.GetColorFormat()),
 +                  static_cast<u32>(resolve_info.copy_dest_info.copy_dest_format),
@@ -12671,7 +12673,7 @@ index e3040bf..818ea49 100644
  
    std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
 diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
-index c1c61d1..125de69 100644
+index c1c61d1..e64cd25 100644
 --- a/src/gpu/xenos/vulkan/texture_cache.cpp
 +++ b/src/gpu/xenos/vulkan/texture_cache.cpp
 @@ -17,6 +17,7 @@
@@ -12787,7 +12789,7 @@ index c1c61d1..125de69 100644
    bool is_3d = key.dimension == xenos::DataDimension::k3D;
    u32 depth_or_array_size = key.GetDepthOrArraySize();
  
-+  // BUILD_V41: 2D single-layer 32-bit (R32_UINT) and 64-bit (R32G32_UINT) uncompressed textures
++  // BUILD_V42: 2D single-layer 32-bit (R32_UINT) and 64-bit (R32G32_UINT) uncompressed textures
 +  // can be written directly through a storage image view, skipping the scratch buffer & copy.
 +  VkFormat storage_format = VK_FORMAT_UNDEFINED;
 +  if (!is_3d && key.dimension != xenos::DataDimension::kCube && depth_or_array_size == 1) {
@@ -12934,7 +12936,7 @@ index c1c61d1..125de69 100644
 +    u64 start = static_cast<u64>(page) << 12;
 +    return size && start < extent_end && start + size > extent_start;
 +  };
-+  // BUILD_V41: Strict non-overlapping lookup (exact V34 semantics) so aliased HDR/lighting
++  // BUILD_V42: Strict non-overlapping lookup (exact V34 semantics) so aliased HDR/lighting
 +  // textures never get corrupted by stale resolve_to_texture destinations.
 +  VulkanTexture* found = nullptr;
 +  for (const auto& texture_pair : textures_) {
@@ -12982,7 +12984,7 @@ index c1c61d1..125de69 100644
 +    u64 start = static_cast<u64>(page) << 12;
 +    return size && start < extent_end && start + size > extent_start;
 +  };
-+  // BUILD_V41: V37 lookup (O(1) by base_page, 8-pixel-rounded size), only for safe non-HDR 8-bit.
++  // BUILD_V42: V37 lookup (O(1) by base_page, 8-pixel-rounded size), only for safe non-HDR 8-bit.
 +  if (dest_base & 0xFFFu) {
 +    return false;
 +  }
@@ -13466,7 +13468,7 @@ index c1c61d1..125de69 100644
                                                                 bool load_mips) {
    VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
    TextureKey texture_key = vulkan_texture.GetKey();
-+  // BUILD_V41: Flush any stale resolve_to_texture destinations overlapping the guest memory
++  // BUILD_V42: Flush any stale resolve_to_texture destinations overlapping the guest memory
 +  // this texture load is about to read from shared_memory (100% coherency for aliasing textures).
 +  if (!stale_resolve_textures_.empty()) {
 +    if (load_base && vulkan_texture.GetGuestBaseSize()) {
@@ -13491,7 +13493,7 @@ index c1c61d1..125de69 100644
 -  VkBuffer scratch_buffer = scratch_buffer_acquisition.GetBuffer();
 -  if (scratch_buffer == VK_NULL_HANDLE) {
 -    return false;
-+  // BUILD_V41: direct storage-image write for 2D tiled single-mip 32-bpp (R32_UINT),
++  // BUILD_V42: direct storage-image write for 2D tiled single-mip 32-bpp (R32_UINT),
 +  // 64-bpp (R32G32_UINT), and 24_8 depth (R32_UINT) textures, skipping the scratch buffer,
 +  // compute->transfer barrier, and vkCmdCopyBufferToImage.
 +  VkPipeline storage_dest_pipeline = VK_NULL_HANDLE;
@@ -13730,7 +13732,7 @@ index c1c61d1..125de69 100644
      REXGPU_FAIL(false, "VulkanTextureCache: Failed to create the texture load pipeline layout");
    }
  
-+  // BUILD_V41 (skate3-nx2): storage-image destination descriptor layout, pool, and 32-bpp pipeline.
++  // BUILD_V42 (skate3-nx2): storage-image destination descriptor layout, pool, and 32-bpp pipeline.
 +  {
 +    VkDescriptorSetLayoutBinding storage_binding = {};
 +    storage_binding.binding = 0;
@@ -13786,7 +13788,7 @@ index c1c61d1..125de69 100644
 +            texture_load_depth_unorm_storage_dest_spv::kShader,
 +            sizeof(texture_load_depth_unorm_storage_dest_spv::kShader));
 +#if defined(__SWITCH__)
-+        BootTrace("[boot] BUILD_V41 STORAGE_INIT: p8=%p p32=%p p64=%p pdf=%p pdu=%p",
++        BootTrace("[boot] BUILD_V42 STORAGE_INIT: p8=%p p32=%p p64=%p pdf=%p pdu=%p",
 +                  (void*)load_pipeline_storage_dest_8bpb_,
 +                  (void*)load_pipeline_storage_dest_32bpb_,
 +                  (void*)load_pipeline_storage_dest_64bpb_,
@@ -13797,7 +13799,7 @@ index c1c61d1..125de69 100644
 +    }
 +  }
 +
-+  // BUILD_V41: Initialize on-demand stale resolve_to_texture flush pipeline & descriptor pool.
++  // BUILD_V42: Initialize on-demand stale resolve_to_texture flush pipeline & descriptor pool.
 +  {
 +    VkDescriptorSetLayoutBinding flush_src_binding = {};
 +    flush_src_binding.binding = 0;
@@ -13840,7 +13842,7 @@ index c1c61d1..125de69 100644
 +      }
 +    }
 +#if defined(__SWITCH__)
-+    BootTrace("[boot] BUILD_V41 R2T_FLUSH_INIT: pipe=%p", (void*)flush_resolve_pipeline_);
++    BootTrace("[boot] BUILD_V42 R2T_FLUSH_INIT: pipe=%p", (void*)flush_resolve_pipeline_);
 +#endif
 +  }
 +
@@ -13875,7 +13877,7 @@ index c1c61d1..125de69 100644
        // The swap texture is used only by the presentation post processing passes.
        stage_mask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 diff --git a/src/gpu/xenos/vulkan/texture_cache.h b/src/gpu/xenos/vulkan/texture_cache.h
-index 170aa3c..29d601d 100644
+index 170aa3c..3315fbc 100644
 --- a/src/gpu/xenos/vulkan/texture_cache.h
 +++ b/src/gpu/xenos/vulkan/texture_cache.h
 @@ -21,6 +21,7 @@
@@ -13901,7 +13903,7 @@ index 170aa3c..29d601d 100644
 +    /** Whether the texture has been drawn into without the guest memory being written. */
 +    bool memory_stale = false;
 +  };
-+  // BUILD_V41: Parameters needed to flush a resolve_to_texture destination back to tiled
++  // BUILD_V42: Parameters needed to flush a resolve_to_texture destination back to tiled
 +  // shared_memory on demand if an aliasing texture or partial fallback resolve reads that range.
 +  struct ResolveFlushInfo {
 +    u32 dest_base = 0;
@@ -13920,7 +13922,7 @@ index 170aa3c..29d601d 100644
 +                              xenos::TextureFormat dest_format, u32 dest_pitch_aligned_div_32,
 +                              ResolveDestination& dest_out);
 +  /**
-+   * BUILD_V41: V37-style lookup that also accepts a destination overlapped by other textures
++   * BUILD_V42: V37-style lookup that also accepts a destination overlapped by other textures
 +   * (O(1) base_page index + 8-pixel-rounded size match). Only used for safe non-HDR 8-bit
 +   * resolves; the caller must then call InvalidateOverlappingForResolveDestination.
 +   */
@@ -13938,15 +13940,15 @@ index 170aa3c..29d601d 100644
 +   */
 +  VkFramebuffer BeginResolveDestinationWrite(const ResolveDestination& dest, bool full_overwrite);
 +  /**
-+   * BUILD_V41: Zero-shader vkCmdCopyImage fast path for resolve_to_texture when formats match.
++   * BUILD_V42: Zero-shader vkCmdCopyImage fast path for resolve_to_texture when formats match.
 +   * Transitions the destination texture to TRANSFER_DST_OPTIMAL and returns its VkImage.
 +   */
 +  VkImage BeginResolveDestinationCopy(const ResolveDestination& dest, bool full_overwrite);
-+  /** BUILD_V41: Records flush info and tracks the texture in stale_resolve_textures_. */
++  /** BUILD_V42: Records flush info and tracks the texture in stale_resolve_textures_. */
 +  void SetResolveDestinationFlushInfo(const ResolveDestination& dest,
 +                                      const ResolveFlushInfo& info);
 +  /**
-+   * BUILD_V41: Flushes any stale resolve_to_texture destinations whose guest base memory overlaps
++   * BUILD_V42: Flushes any stale resolve_to_texture destinations whose guest base memory overlaps
 +   * [start, start + length) back into shared_memory before an aliasing load or partial overwrite.
 +   * If clear_only_if_fully_covered is true, textures completely overwritten by [start, start+length)
 +   * are simply unmarked stale without flushing.
@@ -14037,7 +14039,7 @@ index 170aa3c..29d601d 100644
 +  std::unique_ptr<gpu::vulkan::SingleLayoutDescriptorSetPool>
 +      load_dest_storage_descriptor_set_pool_;
 +
-+  // BUILD_V41: On-demand flush of stale resolve_to_texture destinations back to shared_memory.
++  // BUILD_V42: On-demand flush of stale resolve_to_texture destinations back to shared_memory.
 +  void FlushStaleResolveTexture(VulkanTexture& texture);
 +  void UntrackStaleResolveTexture(VulkanTexture* texture);
 +  VkDescriptorSetLayout flush_resolve_source_layout_ = VK_NULL_HANDLE;
@@ -14046,7 +14048,7 @@ index 170aa3c..29d601d 100644
 +  std::unique_ptr<gpu::vulkan::SingleLayoutDescriptorSetPool>
 +      flush_resolve_source_descriptor_set_pool_;
 +  std::vector<VulkanTexture*> stale_resolve_textures_;
-+  // BUILD_V41: base_page index of resolve-destination-capable textures (overlap-allowed lookup).
++  // BUILD_V42: base_page index of resolve-destination-capable textures (overlap-allowed lookup).
 +  std::unordered_map<u32, std::vector<VulkanTexture*>> resolve_dest_textures_by_base_page_;
 +  void RegisterResolveDestinationTexture(VulkanTexture* texture);
 +  void UnregisterResolveDestinationTexture(VulkanTexture* texture);
@@ -14671,7 +14673,7 @@ index 0000000..b02db7d
 +}  // namespace rex::gpu::vulkan::texture_load_64bpb_storage_dest_spv
 diff --git a/src/gpu/xenos/vulkan/texture_load_8bpb_storage_dest_spv.h b/src/gpu/xenos/vulkan/texture_load_8bpb_storage_dest_spv.h
 new file mode 100644
-index 0000000..fa0b1e1
+index 0000000..3eccb72
 --- /dev/null
 +++ b/src/gpu/xenos/vulkan/texture_load_8bpb_storage_dest_spv.h
 @@ -0,0 +1,211 @@
@@ -14679,7 +14681,7 @@ index 0000000..fa0b1e1
 +#include <cstdint>
 +#include <cstddef>
 +
-+// BUILD_V41: Bit-exact direct r8ui STORAGE_IMAGE texture load for 2D tiled 8bpp (spirv-val verified).
++// BUILD_V42: Bit-exact direct r8ui STORAGE_IMAGE texture load for 2D tiled 8bpp (spirv-val verified).
 +namespace rex::gpu::vulkan::texture_load_8bpb_storage_dest_spv {
 +static constexpr uint32_t kShader[] = {
 +    0x07230203u, 0x00010300u, 0x0008000bu, 0x0000010du, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
@@ -15596,10 +15598,10 @@ index 0000000..5efcce8
 +target_link_libraries(rexhid-switch2 PRIVATE rexbase)
 diff --git a/src/hid/switch2/switch2_input_driver.cpp b/src/hid/switch2/switch2_input_driver.cpp
 new file mode 100644
-index 0000000..38cbd0e
+index 0000000..703fb56
 --- /dev/null
 +++ b/src/hid/switch2/switch2_input_driver.cpp
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,161 @@
 +#include <switch.h>
 +
 +#include <array>
@@ -15614,6 +15616,8 @@ index 0000000..38cbd0e
 +#include <rex/hid/pad.h>
 +
 +extern "C" void Switch2DumpBlackbox(const char* reason);
++extern "C" void BootTrace(const char* fmt, ...);
++extern "C" int Switch2ToggleFpsHud(void);
 +
 +namespace rex::hid::switch2 {
 +
@@ -15645,7 +15649,7 @@ index 0000000..38cbd0e
 +    }
 +    padUpdate(&pad_);
 +    const u64 k = padGetButtons(&pad_);
-+    // BUILD_V41: L + R + Minus triggers a black-box ring buffer dump (3s debounce).
++    // BUILD_V42: L + R + Minus triggers a black-box ring buffer dump (3s debounce).
 +    constexpr u64 kBlackboxCombo = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Minus;
 +    if ((k & kBlackboxCombo) == kBlackboxCombo) {
 +      static u64 s_last_dump_tick = 0;
@@ -15655,6 +15659,18 @@ index 0000000..38cbd0e
 +        s_last_dump_tick = now_tick;
 +        Switch2DumpBlackbox("hotkey");
 +      }
++    }
++    // BUILD_V42 final: L + R + Plus toggles the on-screen FPS counter (rising edge, once per press).
++    // L + R + Minus stays the black-box dump hotkey above.
++    {
++      constexpr u64 kFpsHudCombo = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Plus;
++      static bool s_fps_combo_prev = false;
++      const bool fps_combo_now = (k & kFpsHudCombo) == kFpsHudCombo;
++      if (fps_combo_now && !s_fps_combo_prev) {
++        const int visible = Switch2ToggleFpsHud();
++        BootTrace("[boot] BUILD_V42 [Switch2] FPS HUD toggled: %s (L + R + Plus)", visible ? "ON" : "OFF");
++      }
++      s_fps_combo_prev = fps_combo_now;
 +    }
 +    const HidAnalogStickState ls = padGetStickPos(&pad_, 0);
 +    const HidAnalogStickState rs = padGetStickPos(&pad_, 1);
@@ -15769,7 +15785,7 @@ index aeb533a..4ee325b 100644
  rex_target_headers(rexkernel DIRS kernel)
  rexglue_link_host_allocator(rexkernel)
 diff --git a/src/kernel/dispatcher.cpp b/src/kernel/dispatcher.cpp
-index 98d8504..91db83a 100644
+index 98d8504..2d85e6f 100644
 --- a/src/kernel/dispatcher.cpp
 +++ b/src/kernel/dispatcher.cpp
 @@ -16,6 +16,12 @@
@@ -15811,7 +15827,7 @@ index 98d8504..91db83a 100644
    auto thread = std::make_unique<KernelThread>(runtime_, 128 * 1024, 0, [this]() {
      std::unique_lock lock(dispatch_mutex_);
 +#if REX_PLATFORM_SWITCH2
-+    BootTrace("[boot] BUILD_V41 Dispatcher: Kernel Dispatch thread loop started");
++    BootTrace("[boot] BUILD_V42 Dispatcher: Kernel Dispatch thread loop started");
 +#endif
      for (;;) {
 +#if REX_PLATFORM_SWITCH2
@@ -15840,7 +15856,7 @@ index 98d8504..91db83a 100644
        REXSYS_DEV("Dispatch thread processing queued item ({} remaining)", remaining);
        try {
 diff --git a/src/kernel/kernel_thread.cpp b/src/kernel/kernel_thread.cpp
-index 9fa8373..0a19618 100644
+index 9fa8373..fad9f25 100644
 --- a/src/kernel/kernel_thread.cpp
 +++ b/src/kernel/kernel_thread.cpp
 @@ -1,3 +1,8 @@
@@ -15882,7 +15898,7 @@ index 9fa8373..0a19618 100644
      thread_->SetName(thread_name_);
 +#if REX_PLATFORM_SWITCH2
 +    {
-+      // BUILD_V41: Horizon time-slices only priority 0x3B. Guest threads run there so busy
++      // BUILD_V42: Horizon time-slices only priority 0x3B. Guest threads run there so busy
 +      // loops cannot starve each other; host service threads stay above them.
 +      u32 hz = 0x2C;
 +      if (guest_thread_) {
@@ -15912,7 +15928,7 @@ index 9fa8373..0a19618 100644
 +    static std::atomic<uint32_t> s_thr_log{0};
 +    const uint32_t n = s_thr_log.fetch_add(1, std::memory_order_relaxed) + 1;
 +    if (n <= 64) {
-+      BootTrace("[boot] BUILD_V41 KThread #%u: tid=%u name='%s' start=0x%08X flags=0x%X guest=%d",
++      BootTrace("[boot] BUILD_V42 KThread #%u: tid=%u name='%s' start=0x%08X flags=0x%X guest=%d",
 +                n, thread_id_, GetName().c_str(), creation_params_.start_address,
 +                creation_params_.creation_flags, guest_thread_ ? 1 : 0);
 +    }
@@ -15922,7 +15938,7 @@ index 9fa8373..0a19618 100644
    if (thread_name_.empty()) {
      SetName(std::format("XThread{:04X}", thread_->GetSystemID()));
 diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
-index 73c3af8..60e737d 100644
+index 73c3af8..0028901 100644
 --- a/src/kernel/memory.cpp
 +++ b/src/kernel/memory.cpp
 @@ -1,3 +1,7 @@
@@ -15953,7 +15969,7 @@ index 73c3af8..60e737d 100644
 +  // software by rex_s2_fold_delta, so no svcMapPhysicalMemory aliases are needed.
 +  {
 +    const size_t arena_size = (static_cast<size_t>(REX_S2_ARENA_SIZE) + 0xFFFF) & ~size_t(0xFFFF);
-+    BootTrace("[boot] Memory: BUILD_V41 allocating flat arena size=0x%zX", arena_size);
++    BootTrace("[boot] Memory: BUILD_V42 allocating flat arena size=0x%zX", arena_size);
 +    mapping_base_ = static_cast<u8*>(std::aligned_alloc(0x10000, arena_size));
 +    if (!mapping_base_) {
 +      BootTrace("[boot] Memory: arena allocation FAILED");
@@ -16032,7 +16048,7 @@ index 73c3af8..60e737d 100644
  }
  
 diff --git a/src/kernel/module_registry.cpp b/src/kernel/module_registry.cpp
-index 11efe8b..9608e4e 100644
+index 11efe8b..ffb3cfe 100644
 --- a/src/kernel/module_registry.cpp
 +++ b/src/kernel/module_registry.cpp
 @@ -18,6 +18,9 @@
@@ -16050,7 +16066,7 @@ index 11efe8b..9608e4e 100644
      } else {
        auto* thread = KernelThread::GetCallingThread();
 +#if REX_PLATFORM_SWITCH2
-+      BootTrace("[boot] BUILD_V41 DllMain ENTER: '%s' entry=0x%08X hmod=0x%08X tid=%u",
++      BootTrace("[boot] BUILD_V42 DllMain ENTER: '%s' entry=0x%08X hmod=0x%08X tid=%u",
 +                module->name.c_str(), module->user.entry_point, module->hmodule_ptr,
 +                thread ? thread->GetThreadID() : 0u);
 +#endif
@@ -16058,7 +16074,7 @@ index 11efe8b..9608e4e 100644
        u64 dllmain_ret = StateOf(runtime_).GetFunctionDispatcher()->Execute(
            thread->GetThreadState(), module->user.entry_point, args, 3);
 +#if REX_PLATFORM_SWITCH2
-+      BootTrace("[boot] BUILD_V41 DllMain RETURN: '%s' ret=0x%08X",
++      BootTrace("[boot] BUILD_V42 DllMain RETURN: '%s' ret=0x%08X",
 +                module->name.c_str(), static_cast<uint32_t>(dllmain_ret));
 +#endif
        if (static_cast<u32>(dllmain_ret) == 0) {
@@ -16446,7 +16462,7 @@ index a8dcc2f..77523aa 100644
  
  void RegisterVideoExports(ModuleObject& module, TitleRuntime& runtime) {
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_xex.cpp b/src/kernel/xboxkrnl/xboxkrnl_xex.cpp
-index 740392b..e165c8e 100644
+index 740392b..682ae25 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_xex.cpp
 +++ b/src/kernel/xboxkrnl/xboxkrnl_xex.cpp
 @@ -10,6 +10,9 @@
@@ -16465,7 +16481,7 @@ index 740392b..e165c8e 100644
    *hmodule_ptr = hmodule;
 -
 +#if REX_PLATFORM_SWITCH2
-+  BootTrace("[boot] BUILD_V41 XexLoadImage('%s') -> status=0x%08X hmod=0x%08X",
++  BootTrace("[boot] BUILD_V42 XexLoadImage('%s') -> status=0x%08X hmod=0x%08X",
 +            std::string(module_name.GetValue()).c_str(), static_cast<uint32_t>(result), hmodule);
 +#endif
    return result;

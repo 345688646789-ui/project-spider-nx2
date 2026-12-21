@@ -5,8 +5,12 @@
 recompiled to ARM64 C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk), and graphics go through
 the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
-> **Status: WIP / experimental.** Everything below comes from real tests on one Switch 2
-> (firmware 23.0.1, kaiHEN). It is not a finished release.
+> **Status: WIP / experimental.** Current source version: **v1.0** (`BUILD_V42`), built on the
+> `BUILD_V41` `960x540` performance base. The `V42` polish changes are **pending hardware
+> confirmation**. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
+>
+> **Bring your own Xbox 360 dump.** This repository contains no game files, no binaries and no
+> recompiled game code. See the legal notice below.
 
 ---
 
@@ -40,7 +44,12 @@ the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
   - освещение чистое у всех четырёх Пауков, костюм Удивительного чистый (`V39`/`V40`);
   - портатив (CPU 1702 МГц, GPU 561 МГц): Нуар `37.7–47.4 FPS` (без ограничения), тяжёлый уровень
     Удивительного (Крэйвен) — медиана `28.7 FPS` (`34.9 мс` в среднем) с пейсером 30 FPS;
-  - экспериментальная сборка `V41` с внутренним разрешением `960×540` **ещё не проверена на железе**.
+  - сборка `V41` с внутренним разрешением `960×540` на железе дала **самую стабильную частоту
+    кадров** в портативе.
+- **v1.0 (`BUILD_V42`)** — полировка поверх `V41`: счётчик FPS скрыт по умолчанию и включается
+  комбинацией **`L + R + Plus`**, **`L + R + Minus`** сохраняет дамп «чёрного ящика», явно задан
+  регион US (`--kernel.user_country=103`), метаданные NACP `1.0.0`. Эти правки `V42` **ещё не
+  подтверждены тестом на железе**.
 - Честно: стабильные 30 FPS в самых тяжёлых сценах в портативе пока не гарантированы.
 
 ---
@@ -71,10 +80,45 @@ Tested on Nintendo Switch 2, firmware **23.0.1**, **kaiHEN**, launched as a home
   cannot raise frames that take longer than 33 ms.
 - **Honest limit:** in the heaviest handheld scenes the GPU is fill-rate bound, so a rock-solid
   30 FPS everywhere is not guaranteed yet.
-- `BUILD_V41` (experimental) reports a `960×540` video mode to the title so it renders at a lower
-  internal resolution (~26.5% fewer pixels). **It has not been tested on hardware yet**; HUD/menu
-  layout, lighting and real FPS are unverified. The 960×540 path can be disabled in
+- `BUILD_V41` reports a `960×540` video mode to the title so it renders at a lower internal
+  resolution (~26.5% fewer pixels). **Confirmed on hardware as the most stable build for frame
+  pacing on Switch 2 handheld.** The `960×540` path can be disabled in
   `include/rex/kernel/xboxkrnl.h` (`FillXVideoMode`) after applying the patches.
+
+### v1.0 (`BUILD_V42`)
+
+`BUILD_V42` keeps the `BUILD_V41` `960x540` performance base and adds polish on top:
+
+- on-screen FPS counter **hidden by default**, toggled with **`L + R + Plus`**;
+- **`L + R + Minus`** still dumps the black-box crash log;
+- explicit US console country (`--kernel.user_country=103`) in addition to English
+  (`--kernel.user_language=1`);
+- NACP metadata version `1.0.0`.
+
+**The `V42` polish changes have not been confirmed on hardware yet.**
+
+## Controls and hotkeys
+
+Positional Switch layout (the button in the same physical position as on an Xbox 360 pad):
+
+| Switch | Xbox 360 |
+| --- | --- |
+| `B` (bottom) | A |
+| `A` (right) | B |
+| `Y` (left) | X |
+| `X` (top) | Y |
+| `L` / `R` | LB / RB |
+| `ZL` / `ZR` | LT / RT |
+| `+` / `-` | Start / Back |
+| Sticks, D-pad, stick clicks | same |
+
+Hotkeys:
+
+- **`L + R + Plus`** — show/hide the on-screen FPS counter (hidden by default since v1.0).
+- **`L + R + Minus`** — dump the black-box crash log to `sdmc:/switch/spidermansd/logs/`.
+
+The in-game button prompt icons are stored in the game's own `.pak` archives, so they still show
+Xbox 360 glyphs; this port does not modify game archives.
 
 ## Tech stack
 
@@ -110,7 +154,9 @@ third-party/                   License notices of upstream projects
 - `Switch2AudioDriver` buffer ring leak fix.
 - 64 MB VMA allocation blocks so freed texture memory returns to the OS.
 - 1024-entry descriptor pool.
-- Experimental `FillXVideoMode` `960×540` toggle (`V41`).
+- `FillXVideoMode` `960×540` toggle (`V41`, confirmed most stable on handheld).
+- v1.0 (`V42`): FPS counter hidden by default (`Switch2FpsHudVisible()` in `vulkan_presenter.cpp`),
+  `L + R + Plus` toggle in `switch2_input_driver.cpp`.
 - SD log commits throttled to once per 10 s (in `src/boot_trace.cpp`).
 
 ## Build
@@ -150,6 +196,11 @@ This writes `generated/default/` and `generated/gamelogic/`.
 ```sh
 scripts/build_switch2.sh       # optional: NRO_ICON=/path/to/own_256x256.jpg
 ```
+
+Optional icon: no icon is included in this repository. If you want one, make your own square
+**256×256 JPEG** and either pass it as `NRO_ICON=/path/to/icon.jpg`, or put it at `assets/icon.jpg`
+and run with `NRO_ICON=assets/icon.jpg`. `assets/` and `*.jpg` are git-ignored; do not commit
+copyrighted cover art.
 
 ### 5. Install on the SD card
 

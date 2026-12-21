@@ -42,3 +42,9 @@ rexglue-sdk/
 .DS_Store
 __pycache__/
 *.pyc
+
+# Optional user-supplied NRO icon (may be copyrighted art)
+assets/
+*.jpg
+*.jpeg
+*.png

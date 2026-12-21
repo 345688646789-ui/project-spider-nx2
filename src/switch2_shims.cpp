@@ -68,7 +68,7 @@ int iconv_close(iconv_t) { return 0; }
 
 #include <unistd.h>
 namespace {
-// BUILD_V41: per-fd striped locks instead of one global mutex, so reads of different
+// BUILD_V42: per-fd striped locks instead of one global mutex, so reads of different
 // files (archives, video) no longer serialize behind each other.
 constexpr size_t kFdLocks = 64;
 std::mutex g_pread_pwrite_locks[kFdLocks];
