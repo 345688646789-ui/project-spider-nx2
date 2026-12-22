@@ -30,7 +30,7 @@ cmake --build "$ROOT/build-switch2" --parallel "$JOBS"
 
 # 3. Package the NRO (metadata only; supply your own 256x256 JPEG icon if you want one)
 mkdir -p "$ROOT/out"
-"$TOOLS/nacptool" --create "Spider-Man: Shattered Dimensions" "Project Spider (Switch 2 port)" "1.0.0" \
+"$TOOLS/nacptool" --create "Spider-Man: Shattered Dimensions" "CATLANTERN with Grok Bot" "1.1.0" \
   "$ROOT/out/spidermansd.nacp"
 ICON_ARGS=()
 if [ -n "${NRO_ICON:-}" ]; then ICON_ARGS=(--icon="$NRO_ICON"); fi

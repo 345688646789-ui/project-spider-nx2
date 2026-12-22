@@ -1,16 +1,58 @@
 # Project Spider — Spider-Man: Shattered Dimensions (Nintendo Switch 2 Homebrew Port, WIP)
 
+**Port made by CATLANTERN with Grok Bot**
+
 **Project Spider** is a work-in-progress native Nintendo Switch 2 homebrew port of the Xbox 360 game
 *Spider-Man: Shattered Dimensions* (Beenox, 2010). The game's PowerPC executables are statically
 recompiled to ARM64 C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk), and graphics go through
 the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
-> **Status: WIP / experimental.** Current source version: **v1.0** (`BUILD_V42`), built on the
-> `BUILD_V41` `960x540` performance base. The `V42` polish changes are **pending hardware
-> confirmation**. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
+> **Status: WIP / experimental.** Current source version: **v1.1** (`BUILD_V45_FINAL`), built on the
+> `BUILD_V41` `960x540` performance base, with optional LSFG 3.1 frame generation and an in-game menu. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
 >
 > **Bring your own Xbox 360 dump.** This repository contains no game files, no binaries and no
 > recompiled game code. See the legal notice below.
+
+---
+
+## v1.1 (`BUILD_V45_FINAL`) — what's new
+
+- **Optional native Lossless Scaling (LSFG 3.1) 2x Frame Generation** on Nintendo Switch 2: the LSFG
+  compute passes run on the console GPU through Vulkan (native `FP16`), submitted asynchronously with a
+  GPU semaphore (`done_sem_`) and half-frame pacing between the generated and the real frame.
+  Shaders are translated at runtime from **your own** `Lossless.dll` (DXBC -> SPIR-V via `dxbc-spirv`)
+  and cached on the SD card. Frame Gen is **OFF by default**; without the DLL the port runs normally.
+- **In-game overlay menu: `L + R + Down`** (D-pad to move/change; game input is paused while it is open):
+
+  | Item | Values |
+  | --- | --- |
+  | `FRAME GEN` | `OFF` (default) / `2X` |
+  | `FG MODE` | `PERF` / `NORMAL` |
+  | `FLOW SCALE` | `25%` / `50%` / `75%` |
+  | `FPS CAP` | `30 FPS` (default) / `UNCAPPED` |
+  | `FPS HUD` | `OFF` (default) / `ON` |
+
+- **Real Switch 2 benchmark** (handheld, GPU 561 MHz, `960x540`): base `29.7–29.9 FPS`
+  (`~60 FPS` output with 2x FG), `p95 = 34.9–36.1 ms`, LSFG GPU compute `1.9 ms` (`PERF`) / `3.5 ms` (`NORMAL`).
+  Measured on one console (firmware 23.0.1, kaiHEN); results may differ.
+
+### Legal requirements (v1.1)
+
+1. You must provide your **own legally obtained Xbox 360 dump** of *Spider-Man: Shattered Dimensions*.
+2. Frame Generation is optional and requires your **own licensed copy of Lossless Scaling (Steam)**.
+   Copy `Lossless.dll` from your install to `SD:/switch/spidermansd/Lossless.dll`. This repository
+   contains **no** Lossless Scaling files, shaders or SPIR-V. Without the DLL, Frame Gen stays OFF.
+3. Built on open-source work: [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk),
+   [dxbc-spirv](https://github.com/doitsujin/dxbc-spirv), [rexglue-sdk](https://github.com/rexglue/rexglue-sdk),
+   libounce / OunceVK and kaiHEN. Lossless Scaling belongs to its developer; this project is not affiliated with it.
+
+### v1.1 кратко по-русски
+
+- **Port made by CATLANTERN with Grok Bot.**
+- Опциональная **генерация кадров LSFG 3.1 (2x)** прямо на Switch 2; по умолчанию выключена.
+  Нужен **свой** купленный Lossless Scaling (Steam): положи `Lossless.dll` в `SD:/switch/spidermansd/`.
+- Меню в игре: **`L + R + Вниз`** — `FRAME GEN`, `FG MODE`, `FLOW SCALE`, `FPS CAP` (`30 FPS` / `UNCAPPED`), `FPS HUD`.
+- Тест на портативе (561 МГц, `960x540`): база `29.7–29.9 FPS`, `~60 FPS` с FG 2x, `p95 = 34.9–36.1 мс`, LSFG `1.9 / 3.5 мс`.
 
 ---
 
@@ -166,6 +208,8 @@ private — they hold your game files or code derived from them.
 
 ### 1. Patch the SDK
 
+(v1.1 also needs [dxbc-spirv](https://github.com/doitsujin/dxbc-spirv) cloned next to this repo, or `-DDXBC_SPIRV_DIR=...`.)
+
 ```sh
 scripts/apply_patches.sh        # clones rexglue-sdk v0.13.1 into ../rexglue-sdk and applies patches
 ```
@@ -220,6 +264,8 @@ Logs are written to `sdmc:/switch/spidermansd/logs/`.
 - Other Xbox 360 Spider-Man titles
 
 ## Credits and license
+
+**Port made by CATLANTERN with Grok Bot.**
 
 - [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the Xenia project it derives from —
   see [`third-party/ReXGlue-LICENSE`](third-party/ReXGlue-LICENSE).

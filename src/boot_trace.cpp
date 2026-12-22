@@ -16,10 +16,23 @@ extern "C" void Switch2DumpBlackbox(const char* reason);
 #include <exception>
 #include <switch.h>
 
-// BUILD_V42 final: on-screen FPS counter is hidden by default; L + R + Plus toggles it.
+// BUILD_V43_LSFG: Overlay Menu + LSFG 3.1 + FPS HUD + FPS Cap live controls.
+// Defaults at boot: Frame Gen = OFF, FG Mode = PERF, Flow Scale = 50% (idx=1),
+// FPS Cap = 30 FPS (1), FPS HUD = OFF (0), Menu = CLOSED (0).
 namespace {
 std::atomic<int> g_fps_hud_visible{0};
+std::atomic<int> g_menu_open{0};
+std::atomic<int> g_menu_cursor{0};
+std::atomic<int> g_fg_enabled{0};      // 0 = OFF, 1 = 2X
+std::atomic<int> g_fg_perf_mode{1};    // 1 = PERF, 0 = NORMAL
+std::atomic<int> g_fg_flow_idx{1};     // 0 = 25%, 1 = 50%, 2 = 75%
+std::atomic<int> g_fps_cap_mode{0};    // 0 = 30 FPS, 1 = UNCAPPED
+std::atomic<int> g_fg_status{0};       // 0=OK/IDLE, 1=LOADING, 2=NO DLL, 3=NO VK FEAT, 4=INIT ERR
+std::atomic<uint32_t> g_fg_last_us{0}; // last LSFG compute time in microseconds
+std::atomic<int> g_fg_active{0};       // 1 if LSFG generated a frame recently
 }
+extern "C" void BootTrace(const char* fmt, ...);
+
 extern "C" int Switch2FpsHudVisible(void) {
   return g_fps_hud_visible.load(std::memory_order_relaxed);
 }
@@ -27,6 +40,101 @@ extern "C" int Switch2ToggleFpsHud(void) {
   const int now = g_fps_hud_visible.load(std::memory_order_relaxed) ? 0 : 1;
   g_fps_hud_visible.store(now, std::memory_order_relaxed);
   return now;
+}
+extern "C" int Switch2MenuIsOpen(void) {
+  return g_menu_open.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2MenuToggle(void) {
+  const int now = g_menu_open.load(std::memory_order_relaxed) ? 0 : 1;
+  g_menu_open.store(now, std::memory_order_relaxed);
+  return now;
+}
+extern "C" int Switch2MenuGetCursor(void) {
+  return g_menu_cursor.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFrameGenEnabled(void) {
+  return g_fg_enabled.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFgPerfMode(void) {
+  return g_fg_perf_mode.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFgFlowScaleIdx(void) {
+  return g_fg_flow_idx.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFpsCapMode(void) {
+  return g_fps_cap_mode.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFpsCapEnabled(void) {
+  return g_fps_cap_mode.load(std::memory_order_relaxed) == 0;
+}
+extern "C" int Switch2GetFgStatus(void) {
+  return g_fg_status.load(std::memory_order_relaxed);
+}
+extern "C" void Switch2SetFgStatus(int status) {
+  g_fg_status.store(status, std::memory_order_relaxed);
+}
+extern "C" void Switch2ReportFgStats(float fg_ms, int active) {
+  const uint32_t us = fg_ms > 0.0f ? static_cast<uint32_t>(fg_ms * 1000.0f) : 0u;
+  g_fg_last_us.store(us, std::memory_order_relaxed);
+  g_fg_active.store(active ? 1 : 0, std::memory_order_relaxed);
+}
+extern "C" float Switch2GetFgLastMs(void) {
+  return static_cast<float>(g_fg_last_us.load(std::memory_order_relaxed)) * 0.001f;
+}
+extern "C" int Switch2GetFgActive(void) {
+  return g_fg_active.load(std::memory_order_relaxed);
+}
+// dir: bit0=UP, bit1=DOWN, bit2=LEFT, bit3=RIGHT, bit4=CONFIRM(A/B)
+extern "C" void Switch2MenuHandleInput(uint32_t pressed_mask) {
+  if (!g_menu_open.load(std::memory_order_relaxed)) return;
+  constexpr int kNumItems = 5;
+  int cur = g_menu_cursor.load(std::memory_order_relaxed);
+  if (pressed_mask & 0x01u) {
+    cur = (cur + kNumItems - 1) % kNumItems;
+    g_menu_cursor.store(cur, std::memory_order_relaxed);
+  }
+  if (pressed_mask & 0x02u) {
+    cur = (cur + 1) % kNumItems;
+    g_menu_cursor.store(cur, std::memory_order_relaxed);
+  }
+  const int delta = (pressed_mask & 0x08u) ? 1 : ((pressed_mask & 0x04u) ? -1 : ((pressed_mask & 0x10u) ? 1 : 0));
+  if (delta != 0) {
+    switch (cur) {
+      case 0: {
+        const int v = g_fg_enabled.load(std::memory_order_relaxed) ? 0 : 1;
+        g_fg_enabled.store(v, std::memory_order_relaxed);
+        if (!v) g_fg_active.store(0, std::memory_order_relaxed);
+        BootTrace("[LSFG] Menu: FRAME GEN -> %s", v ? "2X" : "OFF");
+        break;
+      }
+      case 1: {
+        const int v = g_fg_perf_mode.load(std::memory_order_relaxed) ? 0 : 1;
+        g_fg_perf_mode.store(v, std::memory_order_relaxed);
+        BootTrace("[LSFG] Menu: FG MODE -> %s", v ? "PERF" : "NORMAL");
+        break;
+      }
+      case 2: {
+        int idx = g_fg_flow_idx.load(std::memory_order_relaxed);
+        idx = (idx + delta + 3) % 3;
+        g_fg_flow_idx.store(idx, std::memory_order_relaxed);
+        static const char* kLabels[3] = {"25%", "50%", "75%"};
+        BootTrace("[LSFG] Menu: FLOW SCALE -> %s", kLabels[idx]);
+        break;
+      }
+      case 3: {
+        const int v = g_fps_cap_mode.load(std::memory_order_relaxed) ? 0 : 1;
+        g_fps_cap_mode.store(v, std::memory_order_relaxed);
+        static const char* kCap[2] = {"30 FPS", "UNCAPPED"};
+        BootTrace("[LSFG] Menu: FPS CAP -> %s", kCap[v]);
+        break;
+      }
+      case 4: {
+        const int v = Switch2ToggleFpsHud();
+        BootTrace("[LSFG] Menu: FPS HUD -> %s", v ? "ON" : "OFF");
+        break;
+      }
+    }
+  }
 }
 
 
@@ -805,8 +913,8 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
   const uint32_t r2tm4 = g_prof_r2t_miss[4].exchange(0, std::memory_order_relaxed);
   const uint32_t bar_orig = g_prof_bar_orig.exchange(0, std::memory_order_relaxed);
   const uint32_t bar_emit = g_prof_bar_emit.exchange(0, std::memory_order_relaxed);
-  BootTrace("[boot] BUILD_V42 PERF: fps=%.1f avg=%.1fms p95=%.1fms fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
-            fps, avg_ms, p95_ms,
+  BootTrace("[boot] BUILD_V45_FINAL PERF: fps=%.1f avg=%.1fms p95=%.1fms fg=%d/%.1fms cap=%d fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
+            fps, avg_ms, p95_ms, g_fg_active.load(std::memory_order_relaxed), static_cast<double>(g_fg_last_us.load(std::memory_order_relaxed)) * 0.001, g_fps_cap_mode.load(std::memory_order_relaxed),
             static_cast<double>(t_fwait) * to_ms_per_frame,
             static_cast<double>(t_rwait) * to_ms_per_frame,
             static_cast<double>(t_draw) * to_ms_per_frame,

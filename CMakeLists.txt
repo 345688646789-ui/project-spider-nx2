@@ -78,11 +78,29 @@ target_precompile_headers(spidermansd_gamelogic PRIVATE
 )
 
 # 3. Main Switch 2 ELF
+# v1.1: dxbc-spirv (MIT, https://github.com/doitsujin/dxbc-spirv) translates Lossless.dll DXBC
+# shaders to SPIR-V at runtime on the console. Clone it next to this repo or pass -DDXBC_SPIRV_DIR=...
+if (NOT DEFINED DXBC_SPIRV_DIR)
+  set(DXBC_SPIRV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../dxbc-spirv")
+endif ()
+file(GLOB DXBC_SPV_SRCS
+  "${DXBC_SPIRV_DIR}/dxbc/*.cpp"
+  "${DXBC_SPIRV_DIR}/ir/*.cpp"
+  "${DXBC_SPIRV_DIR}/ir/passes/*.cpp"
+  "${DXBC_SPIRV_DIR}/spirv/*.cpp"
+  "${DXBC_SPIRV_DIR}/util/*.cpp"
+)
+add_library(dxbc_spv STATIC ${DXBC_SPV_SRCS})
+target_include_directories(dxbc_spv PUBLIC "${DXBC_SPIRV_DIR}")
+target_compile_definitions(dxbc_spv PUBLIC DXBC_SPV_ENABLE_SM5 DXBC_SPV_ENABLE_SPIRV NDEBUG)
+target_compile_options(dxbc_spv PRIVATE -O3 -fno-exceptions -Wno-unused-variable -Wno-sign-compare)
+
 add_executable(spidermansd
   src/main_switch2.cpp
   src/boot_trace.cpp
   src/switch2_shims.cpp
   src/heap_shrink_switch2.cpp
+  src/lsfg_shader_loader.cpp
 )
 target_include_directories(spidermansd PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -150,5 +168,6 @@ target_link_libraries(spidermansd PRIVATE
   "${REX_SDK_LIB_DIR}/libdisasm.a"
   # BUILD_V17: rexglue FFmpeg fork (xmaframes) built by the SDK, not devkitPro portlibs libavcodec.
   "${REX_SDK_LIB_DIR}/liblibavcodec.a" "${REX_SDK_LIB_DIR}/liblibavutil.a" -lz
+  dxbc_spv
   -lvulkan -lkaihen -lnx -lm
 )

@@ -8,6 +8,7 @@ Diffs against upstream [rexglue-sdk v0.13.1](https://github.com/rexglue/rexglue-
 | `0001-rexglue-sdk-v0.13.1-switch2.patch` | rexglue-sdk root | Switch 2 platform layer (memory, fibers, dynlib), `src/apu/switch2` audio driver, `src/hid/switch2`, `src/ui/switch2`, `nn::vi` Vulkan surface, Xenos Vulkan renderer changes for NVK, CMake changes |
 | `0002-ffmpeg-submodule-switch2.patch` | `thirdparty/FFmpeg` (`0604b46`) | Switch 2 aarch64 FFmpeg config (`config_switch2_aarch64.h`) |
 | `0003-spdlog-submodule-switch2.patch` | `thirdparty/spdlog` | `tm_gmtoff` guard for Switch |
+| `0005-rexglue-sdk-lsfg-v45-final.patch` | rexglue-sdk root, after `0001` | v1.1: `LsfgNx2` LSFG 3.1 compute engine (`lsfg_nx2.*`), optional Vulkan features, presenter 2-pass FG + overlay menu, FPS cap modes, `L + R + Down` menu input |
 | `0004-renderdoc-header-switch2.patch` | `thirdparty/renderdoc/renderdoc_app.h` | Treat `__SWITCH__` like Linux for the calling convention macro |
 
 Notable changes in `0001` (verified on hardware in `BUILD_V39`/`V40` unless noted):

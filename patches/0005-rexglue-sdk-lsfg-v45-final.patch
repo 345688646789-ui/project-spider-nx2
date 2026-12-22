@@ -1,0 +1,2362 @@
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index c3d6258..ec7640b 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -84,6 +84,7 @@ set(REXGPU_XENOS_HOST_VULKAN_SOURCES
+     host/vulkan/vulkan_instance.cpp
+     host/vulkan/vulkan_mem_alloc.cpp
+     host/vulkan/vulkan_presenter.cpp
++    host/vulkan/lsfg_nx2.cpp
+     host/vulkan/vulkan_provider.cpp
+     host/vulkan/vulkan_submission_tracker.cpp
+     host/vulkan/vulkan_upload_buffer_pool.cpp
+diff --git a/src/gpu/xenos/host/vulkan/lsfg_nx2.cpp b/src/gpu/xenos/host/vulkan/lsfg_nx2.cpp
+new file mode 100644
+index 0000000..66df8c0
+--- /dev/null
++++ b/src/gpu/xenos/host/vulkan/lsfg_nx2.cpp
+@@ -0,0 +1,1256 @@
++#include "gpu/xenos/host/vulkan/lsfg_nx2.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++
++#include "gpu/xenos/host/vulkan/vulkan_device.h"
++
++extern "C" void BootTrace(const char* fmt, ...);
++extern "C" int Switch2LsfgCheckDll(void);
++extern "C" int Switch2LsfgLoadShaderSpirv(uint32_t res_id, int use_fp16,
++                                          uint32_t** out_words, size_t* out_word_count);
++extern "C" void Switch2LsfgFreeShaderSpirv(uint32_t* words);
++
++namespace rex::gpu::vulkan {
++
++namespace {
++
++struct LsfgConstantBuffer {
++  uint32_t inputOffset[2];
++  uint32_t firstIter;
++  uint32_t firstIterS;
++  uint32_t advancedColorKind;
++  uint32_t hdrSupport;
++  float resolutionInvScale;
++  float timestamp;
++  float uiThreshold;
++  uint32_t pad[3];
++};
++
++uint32_t FindMemType(uint32_t type_bits, uint32_t preferred_mask, uint32_t fallback_mask) {
++  uint32_t mask = type_bits & preferred_mask;
++  if (!mask) mask = type_bits & fallback_mask;
++  if (!mask) mask = type_bits;
++  if (!mask) return UINT32_MAX;
++  return static_cast<uint32_t>(__builtin_ctz(mask));
++}
++
++inline VkExtent2D ClampExt(uint32_t w, uint32_t h) {
++  return VkExtent2D{std::max<uint32_t>(1u, w), std::max<uint32_t>(1u, h)};
++}
++
++}  // namespace
++
++LsfgNx2::~LsfgNx2() {
++  Shutdown(VK_NULL_HANDLE);
++}
++
++void LsfgNx2::Shutdown(VkQueue queue_for_idle) {
++  if (!vulkan_device_) {
++    initialized_ = false;
++    return;
++  }
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  if (fence_pending_ && fence_ != VK_NULL_HANDLE) {
++    dfn.vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX);
++    fence_pending_ = false;
++  }
++  if (queue_for_idle != VK_NULL_HANDLE) {
++    dfn.vkQueueWaitIdle(queue_for_idle);
++  } else if (initialized_) {
++    const auto q_acq = vulkan_device_->AcquireQueue(vulkan_device_->GetQueueFamilyGraphicsCompute(), 0);
++    dfn.vkQueueWaitIdle(q_acq.GetQueue());
++  }
++
++  for (auto& g : gamma_) {
++    for (auto& img : g.temp1) DestroyImage(img);
++    for (auto& img : g.temp2) DestroyImage(img);
++    g.temp1.clear();
++    g.temp2.clear();
++    DestroyImage(g.out);
++  }
++  for (auto& d : delta_) {
++    for (auto& img : d.temp1) DestroyImage(img);
++    for (auto& img : d.temp2) DestroyImage(img);
++    d.temp1.clear();
++    d.temp2.clear();
++    DestroyImage(d.out1);
++    DestroyImage(d.out2);
++  }
++  for (auto& img : beta_.temp1) DestroyImage(img);
++  for (auto& img : beta_.temp2) DestroyImage(img);
++  for (auto& img : beta_.out) DestroyImage(img);
++  for (auto& a : alpha_) {
++    for (auto& img : a.temp1) DestroyImage(img);
++    for (auto& img : a.temp2) DestroyImage(img);
++    for (auto& img : a.temp3) DestroyImage(img);
++    a.temp1.clear();
++    a.temp2.clear();
++    a.temp3.clear();
++    for (auto& ring : a.out) {
++      for (auto& img : ring) DestroyImage(img);
++      ring.clear();
++    }
++  }
++  for (auto& img : mip_imgs_) DestroyImage(img);
++  for (auto& img : in_imgs_) DestroyImage(img);
++  DestroyImage(out_img_);
++  DestroyImage(dummy_img_);
++
++  DestroyShaderPipe(pipe_mipmaps_);
++  for (auto& p : pipe_alpha_) DestroyShaderPipe(p);
++  for (auto& p : pipe_beta_) DestroyShaderPipe(p);
++  for (auto& p : pipe_gamma_) DestroyShaderPipe(p);
++  for (auto& p : pipe_delta_) DestroyShaderPipe(p);
++  DestroyShaderPipe(pipe_generate_);
++
++  DestroyBuffer(ubo_default_);
++  DestroyBuffer(ubo_ts05_);
++  DestroyBuffer(ubo_ts05_first_);
++  DestroyBuffer(ubo_ts05_first_s_);
++
++  for (auto& s : samplers_) {
++    if (s != VK_NULL_HANDLE) {
++      dfn.vkDestroySampler(dev, s, nullptr);
++      s = VK_NULL_HANDLE;
++    }
++  }
++  if (ds_pool_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyDescriptorPool(dev, ds_pool_, nullptr);
++    ds_pool_ = VK_NULL_HANDLE;
++  }
++  if (ts_pool_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyQueryPool(dev, ts_pool_, nullptr);
++    ts_pool_ = VK_NULL_HANDLE;
++  }
++  if (done_sem_ != VK_NULL_HANDLE) {
++    dfn.vkDestroySemaphore(dev, done_sem_, nullptr);
++    done_sem_ = VK_NULL_HANDLE;
++  }
++  if (fence_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyFence(dev, fence_, nullptr);
++    fence_ = VK_NULL_HANDLE;
++  }
++  fence_pending_ = false;
++  done_sem_signaled_ = false;
++  ts_written_ = false;
++  ts_period_ns_ = 0.0f;
++  last_gpu_ms_ = 0.0f;
++  if (cmd_pool_ != VK_NULL_HANDLE) {
++    dfn.vkDestroyCommandPool(dev, cmd_pool_, nullptr);
++    cmd_pool_ = VK_NULL_HANDLE;
++    cmd_buf_ = VK_NULL_HANDLE;
++  }
++
++  initialized_ = false;
++  frame_idx_ = 0;
++  extent_ = {0, 0};
++  vulkan_device_ = nullptr;
++}
++
++bool LsfgNx2::CreateImage(VkExtent2D ext, VkFormat fmt, VkImageUsageFlags usage, Img& out) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  ext = ClampExt(ext.width, ext.height);
++
++  VkImageCreateInfo ici{};
++  ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++  ici.imageType = VK_IMAGE_TYPE_2D;
++  ici.format = fmt;
++  ici.extent = {ext.width, ext.height, 1};
++  ici.mipLevels = 1;
++  ici.arrayLayers = 1;
++  ici.samples = VK_SAMPLE_COUNT_1_BIT;
++  ici.tiling = VK_IMAGE_TILING_OPTIMAL;
++  ici.usage = usage;
++  ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++  if (dfn.vkCreateImage(dev, &ici, nullptr, &out.image) != VK_SUCCESS) {
++    return false;
++  }
++
++  VkMemoryRequirements mr{};
++  dfn.vkGetImageMemoryRequirements(dev, out.image, &mr);
++  const auto& mt = vulkan_device_->GetMemoryTypes();
++  const uint32_t mem_idx = FindMemType(mr.memoryTypeBits, mt.device_local, mr.memoryTypeBits);
++  if (mem_idx == UINT32_MAX) {
++    DestroyImage(out);
++    return false;
++  }
++
++  VkMemoryAllocateInfo mai{};
++  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++  mai.allocationSize = mr.size;
++  mai.memoryTypeIndex = mem_idx;
++  if (dfn.vkAllocateMemory(dev, &mai, nullptr, &out.memory) != VK_SUCCESS) {
++    DestroyImage(out);
++    return false;
++  }
++  if (dfn.vkBindImageMemory(dev, out.image, out.memory, 0) != VK_SUCCESS) {
++    DestroyImage(out);
++    return false;
++  }
++
++  VkImageViewCreateInfo ivci{};
++  ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++  ivci.image = out.image;
++  ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
++  ivci.format = fmt;
++  ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  ivci.subresourceRange.baseMipLevel = 0;
++  ivci.subresourceRange.levelCount = 1;
++  ivci.subresourceRange.baseArrayLayer = 0;
++  ivci.subresourceRange.layerCount = 1;
++  if (dfn.vkCreateImageView(dev, &ivci, nullptr, &out.view) != VK_SUCCESS) {
++    DestroyImage(out);
++    return false;
++  }
++  out.extent = ext;
++  out.format = fmt;
++  return true;
++}
++
++void LsfgNx2::DestroyImage(Img& img) {
++  if (!vulkan_device_) return;
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  if (img.view != VK_NULL_HANDLE) dfn.vkDestroyImageView(dev, img.view, nullptr);
++  if (img.image != VK_NULL_HANDLE) dfn.vkDestroyImage(dev, img.image, nullptr);
++  if (img.memory != VK_NULL_HANDLE) dfn.vkFreeMemory(dev, img.memory, nullptr);
++  img = {};
++}
++
++bool LsfgNx2::CreateUniformBuffer(const void* data, size_t size, Buf& out) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++
++  VkBufferCreateInfo bci{};
++  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++  bci.size = size;
++  bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
++  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  if (dfn.vkCreateBuffer(dev, &bci, nullptr, &out.buffer) != VK_SUCCESS) {
++    return false;
++  }
++
++  VkMemoryRequirements mr{};
++  dfn.vkGetBufferMemoryRequirements(dev, out.buffer, &mr);
++  const auto& mt = vulkan_device_->GetMemoryTypes();
++  const uint32_t mem_idx =
++      FindMemType(mr.memoryTypeBits, mt.host_visible & mt.host_coherent, mt.host_visible);
++  if (mem_idx == UINT32_MAX) {
++    DestroyBuffer(out);
++    return false;
++  }
++
++  VkMemoryAllocateInfo mai{};
++  mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++  mai.allocationSize = mr.size;
++  mai.memoryTypeIndex = mem_idx;
++  if (dfn.vkAllocateMemory(dev, &mai, nullptr, &out.memory) != VK_SUCCESS) {
++    DestroyBuffer(out);
++    return false;
++  }
++  if (dfn.vkBindBufferMemory(dev, out.buffer, out.memory, 0) != VK_SUCCESS) {
++    DestroyBuffer(out);
++    return false;
++  }
++
++  void* mapped = nullptr;
++  if (dfn.vkMapMemory(dev, out.memory, 0, size, 0, &mapped) != VK_SUCCESS || !mapped) {
++    DestroyBuffer(out);
++    return false;
++  }
++  std::memcpy(mapped, data, size);
++  dfn.vkUnmapMemory(dev, out.memory);
++  out.size = size;
++  return true;
++}
++
++void LsfgNx2::DestroyBuffer(Buf& buf) {
++  if (!vulkan_device_) return;
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  if (buf.buffer != VK_NULL_HANDLE) dfn.vkDestroyBuffer(dev, buf.buffer, nullptr);
++  if (buf.memory != VK_NULL_HANDLE) dfn.vkFreeMemory(dev, buf.memory, nullptr);
++  buf = {};
++}
++
++bool LsfgNx2::CreateSampler(VkSamplerAddressMode mode, VkCompareOp cmp, bool white_border,
++                            VkSampler& out) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  VkSamplerCreateInfo sci{};
++  sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
++  sci.magFilter = VK_FILTER_LINEAR;
++  sci.minFilter = VK_FILTER_LINEAR;
++  sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
++  sci.addressModeU = mode;
++  sci.addressModeV = mode;
++  sci.addressModeW = mode;
++  sci.compareOp = cmp;
++  sci.maxLod = VK_LOD_CLAMP_NONE;
++  sci.borderColor = white_border ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
++                                 : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++  return dfn.vkCreateSampler(dev, &sci, nullptr, &out) == VK_SUCCESS;
++}
++
++bool LsfgNx2::CreateShaderPipe(uint32_t res_id, bool use_fp16,
++                               uint32_t cbv, uint32_t samp, uint32_t srv, uint32_t uav,
++                               ShaderPipe& out) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++
++  uint32_t* words = nullptr;
++  size_t word_count = 0;
++  if (!Switch2LsfgLoadShaderSpirv(res_id, use_fp16 ? 1 : 0, &words, &word_count) ||
++      !words || word_count == 0) {
++    BootTrace("[LSFG] failed to load SPIR-V for res_id=%u fp16=%d", res_id, use_fp16 ? 1 : 0);
++    return false;
++  }
++
++  VkShaderModuleCreateInfo smci{};
++  smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++  smci.codeSize = word_count * sizeof(uint32_t);
++  smci.pCode = words;
++  const VkResult sm_res = dfn.vkCreateShaderModule(dev, &smci, nullptr, &out.module);
++  Switch2LsfgFreeShaderSpirv(words);
++  if (sm_res != VK_SUCCESS) {
++    BootTrace("[LSFG] vkCreateShaderModule(res_id=%u) failed: %d", res_id, static_cast<int>(sm_res));
++    return false;
++  }
++
++  std::vector<VkDescriptorSetLayoutBinding> bindings;
++  uint32_t b = 0;
++  auto add_b = [&](uint32_t count, VkDescriptorType type) {
++    for (uint32_t i = 0; i < count; ++i) {
++      VkDescriptorSetLayoutBinding lb{};
++      lb.binding = b++;
++      lb.descriptorType = type;
++      lb.descriptorCount = 1;
++      lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++      bindings.push_back(lb);
++    }
++  };
++  add_b(cbv, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
++  add_b(samp, VK_DESCRIPTOR_TYPE_SAMPLER);
++  add_b(srv, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
++  add_b(uav, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
++
++  VkDescriptorSetLayoutCreateInfo dslci{};
++  dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++  dslci.bindingCount = static_cast<uint32_t>(bindings.size());
++  dslci.pBindings = bindings.data();
++  if (dfn.vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &out.ds_layout) != VK_SUCCESS) {
++    DestroyShaderPipe(out);
++    return false;
++  }
++
++  VkPipelineLayoutCreateInfo plci{};
++  plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++  plci.setLayoutCount = 1;
++  plci.pSetLayouts = &out.ds_layout;
++  if (dfn.vkCreatePipelineLayout(dev, &plci, nullptr, &out.pipe_layout) != VK_SUCCESS) {
++    DestroyShaderPipe(out);
++    return false;
++  }
++
++  VkComputePipelineCreateInfo cpci{};
++  cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++  cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++  cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++  cpci.stage.module = out.module;
++  cpci.stage.pName = "main";
++  cpci.layout = out.pipe_layout;
++  const VkResult p_res =
++      dfn.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &out.pipeline);
++  if (p_res != VK_SUCCESS) {
++    BootTrace("[LSFG] vkCreateComputePipelines(res_id=%u) failed: %d", res_id,
++              static_cast<int>(p_res));
++    DestroyShaderPipe(out);
++    return false;
++  }
++  return true;
++}
++
++void LsfgNx2::DestroyShaderPipe(ShaderPipe& sp) {
++  if (!vulkan_device_) return;
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  if (sp.pipeline != VK_NULL_HANDLE) dfn.vkDestroyPipeline(dev, sp.pipeline, nullptr);
++  if (sp.pipe_layout != VK_NULL_HANDLE) dfn.vkDestroyPipelineLayout(dev, sp.pipe_layout, nullptr);
++  if (sp.ds_layout != VK_NULL_HANDLE) dfn.vkDestroyDescriptorSetLayout(dev, sp.ds_layout, nullptr);
++  if (sp.module != VK_NULL_HANDLE) dfn.vkDestroyShaderModule(dev, sp.module, nullptr);
++  sp = {};
++}
++
++bool LsfgNx2::AllocDS(VkDescriptorSetLayout layout, VkDescriptorSet& out) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  VkDescriptorSetAllocateInfo ai{};
++  ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++  ai.descriptorPool = ds_pool_;
++  ai.descriptorSetCount = 1;
++  ai.pSetLayouts = &layout;
++  return dfn.vkAllocateDescriptorSets(dev, &ai, &out) == VK_SUCCESS;
++}
++
++void LsfgNx2::WriteDS(VkDescriptorSet ds,
++                      const std::vector<VkBuffer>& cbvs,
++                      const std::vector<VkSampler>& samps,
++                      const std::vector<VkImageView>& srvs,
++                      const std::vector<VkImageView>& uavs) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++
++  std::vector<VkDescriptorBufferInfo> b_infos;
++  std::vector<VkDescriptorImageInfo> i_infos;
++  b_infos.reserve(cbvs.size());
++  i_infos.reserve(samps.size() + srvs.size() + uavs.size());
++  std::vector<VkWriteDescriptorSet> writes;
++  writes.reserve(cbvs.size() + samps.size() + srvs.size() + uavs.size());
++
++  uint32_t binding = 0;
++  for (VkBuffer buf : cbvs) {
++    b_infos.push_back({buf, 0, sizeof(LsfgConstantBuffer)});
++    VkWriteDescriptorSet w{};
++    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    w.dstSet = ds;
++    w.dstBinding = binding++;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++    w.pBufferInfo = &b_infos.back();
++    writes.push_back(w);
++  }
++  for (VkSampler s : samps) {
++    i_infos.push_back({s, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
++    VkWriteDescriptorSet w{};
++    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    w.dstSet = ds;
++    w.dstBinding = binding++;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
++    w.pImageInfo = &i_infos.back();
++    writes.push_back(w);
++  }
++  for (VkImageView iv : srvs) {
++    i_infos.push_back({VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL});
++    VkWriteDescriptorSet w{};
++    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    w.dstSet = ds;
++    w.dstBinding = binding++;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    w.pImageInfo = &i_infos.back();
++    writes.push_back(w);
++  }
++  for (VkImageView iv : uavs) {
++    i_infos.push_back({VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL});
++    VkWriteDescriptorSet w{};
++    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    w.dstSet = ds;
++    w.dstBinding = binding++;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    w.pImageInfo = &i_infos.back();
++    writes.push_back(w);
++  }
++  dfn.vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
++}
++
++void LsfgNx2::ComputeBarrier(VkCommandBuffer cmd) {
++  const auto& dfn = vulkan_device_->GetFunctions();
++  VkMemoryBarrier mb{};
++  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++  dfn.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++}
++
++bool LsfgNx2::Initialize(const VulkanDevice* vulkan_device, uint32_t queue_family_index,
++                         VkQueue queue, VkExtent2D extent, bool perf_mode, float flow_scale) {
++  Shutdown(queue);
++  if (!vulkan_device || extent.width == 0 || extent.height == 0) {
++    return false;
++  }
++  if (!vulkan_device->IsLsfgCapable()) {
++    BootTrace("[LSFG] Initialize aborted: device not LSFG-capable");
++    return false;
++  }
++  if (Switch2LsfgCheckDll() != 1) {
++    return false;
++  }
++
++  vulkan_device_ = vulkan_device;
++  perf_mode_ = perf_mode;
++  use_fp16_ = vulkan_device->GetProperties().shaderFloat16;
++  flow_scale_ = flow_scale;
++  extent_ = extent;
++  frame_idx_ = 0;
++
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++  fn_vkCmdBlitImage_ = reinterpret_cast<PFN_vkCmdBlitImage>(vulkan_device_->GetVulkanInstance()->GetFunctions().vkGetDeviceProcAddr(dev, "vkCmdBlitImage"));
++
++  BootTrace("[LSFG] Initializing %ux%u mode=%s fp16=%d flow_scale=%.3f",
++            extent.width, extent.height, perf_mode ? "PERF" : "NORMAL",
++            use_fp16_ ? 1 : 0, flow_scale);
++
++  // Command pool + command buffer + fence
++  VkCommandPoolCreateInfo cpci{};
++  cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++  cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++  cpci.queueFamilyIndex = queue_family_index;
++  if (dfn.vkCreateCommandPool(dev, &cpci, nullptr, &cmd_pool_) != VK_SUCCESS) {
++    Shutdown(queue);
++    return false;
++  }
++  VkCommandBufferAllocateInfo cbai{};
++  cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++  cbai.commandPool = cmd_pool_;
++  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++  cbai.commandBufferCount = 1;
++  if (dfn.vkAllocateCommandBuffers(dev, &cbai, &cmd_buf_) != VK_SUCCESS) {
++    Shutdown(queue);
++    return false;
++  }
++  VkFenceCreateInfo fci{};
++  fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++  if (dfn.vkCreateFence(dev, &fci, nullptr, &fence_) != VK_SUCCESS) {
++    Shutdown(queue);
++    return false;
++  }
++  VkSemaphoreCreateInfo smci{};
++  smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++  if (dfn.vkCreateSemaphore(dev, &smci, nullptr, &done_sem_) != VK_SUCCESS) {
++    Shutdown(queue);
++    return false;
++  }
++  {
++    VkPhysicalDeviceProperties phys_props{};
++    vulkan_device_->GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceProperties(
++        vulkan_device_->GetPhysicalDevice(), &phys_props);
++    ts_period_ns_ = phys_props.limits.timestampPeriod;
++    if (ts_period_ns_ > 0.0f) {
++      VkQueryPoolCreateInfo qpci{};
++      qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++      qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      qpci.queryCount = 2;
++      if (dfn.vkCreateQueryPool(dev, &qpci, nullptr, &ts_pool_) != VK_SUCCESS) {
++        ts_pool_ = VK_NULL_HANDLE;
++      }
++    }
++  }
++
++  // Descriptor pool (generous counts for 160+ sets)
++  VkDescriptorPoolSize pool_sizes[4] = {
++      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128},
++      {VK_DESCRIPTOR_TYPE_SAMPLER, 512},
++      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2048},
++      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
++  };
++  VkDescriptorPoolCreateInfo dpci{};
++  dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++  dpci.maxSets = 256;
++  dpci.poolSizeCount = 4;
++  dpci.pPoolSizes = pool_sizes;
++  if (dfn.vkCreateDescriptorPool(dev, &dpci, nullptr, &ds_pool_) != VK_SUCCESS) {
++    Shutdown(queue);
++    return false;
++  }
++
++  // Samplers
++  if (!CreateSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, false,
++                     samplers_[0]) ||
++      !CreateSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, true,
++                     samplers_[1]) ||
++      !CreateSampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_COMPARE_OP_ALWAYS, false,
++                     samplers_[2])) {
++    Shutdown(queue);
++    return false;
++  }
++
++  // Uniform buffers
++  auto make_ubo = [&](float ts, bool fi, bool fis, Buf& out) {
++    LsfgConstantBuffer cb{};
++    cb.inputOffset[0] = 0;
++    cb.inputOffset[1] = 0;
++    cb.firstIter = fi ? 1u : 0u;
++    cb.firstIterS = fis ? 1u : 0u;
++    cb.advancedColorKind = 0u;
++    cb.hdrSupport = 0u;
++    cb.resolutionInvScale = flow_scale_;
++    cb.timestamp = ts;
++    cb.uiThreshold = 0.5f;
++    return CreateUniformBuffer(&cb, sizeof(cb), out);
++  };
++  if (!make_ubo(0.0f, false, false, ubo_default_) ||
++      !make_ubo(0.5f, false, false, ubo_ts05_) ||
++      !make_ubo(0.5f, true, false, ubo_ts05_first_) ||
++      !make_ubo(0.5f, false, true, ubo_ts05_first_s_)) {
++    Shutdown(queue);
++    return false;
++  }
++
++  // Create compute pipelines (PERF = v3.1p, NORMAL = v3.1)
++  const uint32_t kHalf = perf_mode_ ? 1u : 2u;
++  const uint32_t kOut = perf_mode_ ? 2u : 4u;
++  const uint32_t kTemp = perf_mode_ ? 2u : 4u;
++  const uint32_t kTemp2 = perf_mode_ ? 1u : 2u;
++
++  bool ok = true;
++  ok &= CreateShaderPipe(255, use_fp16_, 1, 1, 1, 7, pipe_mipmaps_);
++  ok &= CreateShaderPipe(256, use_fp16_, 1, 2, 5, 1, pipe_generate_);
++
++  const uint32_t alpha_ids[4] = {
++      perf_mode_ ? 290u : 267u, perf_mode_ ? 291u : 268u,
++      perf_mode_ ? 292u : 269u, perf_mode_ ? 293u : 270u};
++  ok &= CreateShaderPipe(alpha_ids[0], use_fp16_, 0, 1, 1, kHalf, pipe_alpha_[0]);
++  ok &= CreateShaderPipe(alpha_ids[1], use_fp16_, 0, 1, kHalf, kHalf, pipe_alpha_[1]);
++  ok &= CreateShaderPipe(alpha_ids[2], use_fp16_, 0, 1, kHalf, kOut, pipe_alpha_[2]);
++  ok &= CreateShaderPipe(alpha_ids[3], use_fp16_, 0, 1, kOut, kOut, pipe_alpha_[3]);
++
++  const uint32_t beta_ids[5] = {
++      perf_mode_ ? 298u : 275u, perf_mode_ ? 299u : 276u, perf_mode_ ? 300u : 277u,
++      perf_mode_ ? 301u : 278u, perf_mode_ ? 302u : 279u};
++  ok &= CreateShaderPipe(beta_ids[0], use_fp16_, 0, 1, 3u * kOut, 2, pipe_beta_[0]);
++  ok &= CreateShaderPipe(beta_ids[1], use_fp16_, 0, 1, 2, 2, pipe_beta_[1]);
++  ok &= CreateShaderPipe(beta_ids[2], use_fp16_, 0, 1, 2, 2, pipe_beta_[2]);
++  ok &= CreateShaderPipe(beta_ids[3], use_fp16_, 0, 1, 2, 2, pipe_beta_[3]);
++  ok &= CreateShaderPipe(beta_ids[4], use_fp16_, 1, 1, 2, 6, pipe_beta_[4]);
++
++  const uint32_t gamma_ids[5] = {
++      perf_mode_ ? 280u : 257u, perf_mode_ ? 282u : 259u, perf_mode_ ? 283u : 260u,
++      perf_mode_ ? 284u : 261u, perf_mode_ ? 285u : 262u};
++  ok &= CreateShaderPipe(gamma_ids[0], use_fp16_, 1, 2, 2u * kOut + 1u, 3, pipe_gamma_[0]);
++  ok &= CreateShaderPipe(gamma_ids[1], use_fp16_, 0, 1, 3, kTemp, pipe_gamma_[1]);
++  ok &= CreateShaderPipe(gamma_ids[2], use_fp16_, 0, 1, kTemp, kTemp, pipe_gamma_[2]);
++  ok &= CreateShaderPipe(gamma_ids[3], use_fp16_, 0, 1, kTemp, kTemp, pipe_gamma_[3]);
++  ok &= CreateShaderPipe(gamma_ids[4], use_fp16_, 1, 2, kTemp + 2u, 1, pipe_gamma_[4]);
++
++  const uint32_t delta_ids[10] = {
++      perf_mode_ ? 280u : 257u, perf_mode_ ? 286u : 263u, perf_mode_ ? 287u : 264u,
++      perf_mode_ ? 288u : 265u, perf_mode_ ? 289u : 266u, perf_mode_ ? 281u : 258u,
++      perf_mode_ ? 294u : 271u, perf_mode_ ? 295u : 272u, perf_mode_ ? 296u : 273u,
++      perf_mode_ ? 297u : 274u};
++  ok &= CreateShaderPipe(delta_ids[0], use_fp16_, 1, 2, 2u * kOut + 1u, 3, pipe_delta_[0]);
++  ok &= CreateShaderPipe(delta_ids[1], use_fp16_, 0, 1, 3, kTemp, pipe_delta_[1]);
++  ok &= CreateShaderPipe(delta_ids[2], use_fp16_, 0, 1, kTemp, kTemp, pipe_delta_[2]);
++  ok &= CreateShaderPipe(delta_ids[3], use_fp16_, 0, 1, kTemp, kTemp, pipe_delta_[3]);
++  ok &= CreateShaderPipe(delta_ids[4], use_fp16_, 1, 2, kTemp + 2u, 1, pipe_delta_[4]);
++  ok &= CreateShaderPipe(delta_ids[5], use_fp16_, 1, 2, 2u * kOut + 2u, kTemp2, pipe_delta_[5]);
++  ok &= CreateShaderPipe(delta_ids[6], use_fp16_, 0, 1, kTemp2, kTemp2, pipe_delta_[6]);
++  ok &= CreateShaderPipe(delta_ids[7], use_fp16_, 0, 1, kTemp2, kTemp2, pipe_delta_[7]);
++  ok &= CreateShaderPipe(delta_ids[8], use_fp16_, 0, 1, kTemp2, kTemp2, pipe_delta_[8]);
++  ok &= CreateShaderPipe(delta_ids[9], use_fp16_, 1, 2, kTemp2 + 1u, 1, pipe_delta_[9]);
++
++  if (!ok) {
++    BootTrace("[LSFG] pipeline creation failed");
++    Shutdown(queue);
++    return false;
++  }
++
++  // Create images
++  const VkImageUsageFlags kCSUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  std::vector<VkImage> all_init_imgs;
++  auto reg_img = [&](Img& img) { all_init_imgs.push_back(img.image); };
++
++  ok &= CreateImage({1, 1}, VK_FORMAT_R16G16B16A16_SFLOAT,
++                    kCSUsage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, dummy_img_);
++  if (ok) reg_img(dummy_img_);
++
++  for (size_t i = 0; i < 2; ++i) {
++    ok &= CreateImage(extent_, VK_FORMAT_R8G8B8A8_UNORM,
++                      kCSUsage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, in_imgs_[i]);
++    if (ok) reg_img(in_imgs_[i]);
++  }
++  ok &= CreateImage(extent_, VK_FORMAT_R8G8B8A8_UNORM,
++                    kCSUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_img_);
++  if (ok) reg_img(out_img_);
++
++  const VkExtent2D flow_ext = ClampExt(
++      static_cast<uint32_t>(static_cast<float>(extent_.width) / flow_scale_),
++      static_cast<uint32_t>(static_cast<float>(extent_.height) / flow_scale_));
++  for (size_t i = 0; i < 7; ++i) {
++    ok &= CreateImage(ClampExt(flow_ext.width >> i, flow_ext.height >> i),
++                      VK_FORMAT_R8_UNORM, kCSUsage, mip_imgs_[i]);
++    if (ok) reg_img(mip_imgs_[i]);
++  }
++
++  // Alpha[0..6] images
++  for (size_t lvl = 0; lvl < 7; ++lvl) {
++    auto& a = alpha_[lvl];
++    const VkExtent2D in_ext = mip_imgs_[lvl].extent;
++    const VkExtent2D half_ext = ClampExt((in_ext.width + 1u) >> 1, (in_ext.height + 1u) >> 1);
++    const VkExtent2D qtr_ext = ClampExt((half_ext.width + 1u) >> 1, (half_ext.height + 1u) >> 1);
++    a.temp1.resize(kHalf);
++    a.temp2.resize(kHalf);
++    a.temp3.resize(kOut);
++    for (uint32_t j = 0; j < kHalf; ++j) {
++      ok &= CreateImage(half_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, a.temp1[j]);
++      ok &= CreateImage(half_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, a.temp2[j]);
++      if (ok) { reg_img(a.temp1[j]); reg_img(a.temp2[j]); }
++    }
++    for (uint32_t j = 0; j < kOut; ++j) {
++      ok &= CreateImage(qtr_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, a.temp3[j]);
++      if (ok) reg_img(a.temp3[j]);
++    }
++    for (size_t r = 0; r < 3; ++r) {
++      a.out[r].resize(kOut);
++      for (uint32_t j = 0; j < kOut; ++j) {
++        ok &= CreateImage(qtr_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, a.out[r][j]);
++        if (ok) reg_img(a.out[r][j]);
++      }
++    }
++  }
++
++  // Beta images (extent = alpha[0].out[0][0].extent)
++  {
++    const VkExtent2D b_ext = alpha_[0].out[0][0].extent;
++    for (size_t j = 0; j < 2; ++j) {
++      ok &= CreateImage(b_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, beta_.temp1[j]);
++      ok &= CreateImage(b_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, beta_.temp2[j]);
++      if (ok) { reg_img(beta_.temp1[j]); reg_img(beta_.temp2[j]); }
++    }
++    for (size_t i = 0; i < 6; ++i) {
++      ok &= CreateImage(ClampExt(b_ext.width >> i, b_ext.height >> i),
++                        VK_FORMAT_R8_UNORM, kCSUsage, beta_.out[i]);
++      if (ok) reg_img(beta_.out[i]);
++    }
++  }
++
++  // Gamma[0..6] images (gamma[i] operates on alpha[6 - i])
++  const uint32_t kGTemp1 = std::max<uint32_t>(3u, kTemp);
++  for (size_t i = 0; i < 7; ++i) {
++    auto& g = gamma_[i];
++    const VkExtent2D g_ext = alpha_[6 - i].out[0][0].extent;
++    g.temp1.resize(kGTemp1);
++    g.temp2.resize(kTemp);
++    for (uint32_t j = 0; j < kGTemp1; ++j) {
++      ok &= CreateImage(g_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, g.temp1[j]);
++      if (ok) reg_img(g.temp1[j]);
++    }
++    for (uint32_t j = 0; j < kTemp; ++j) {
++      ok &= CreateImage(g_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, g.temp2[j]);
++      if (ok) reg_img(g.temp2[j]);
++    }
++    ok &= CreateImage(g_ext, VK_FORMAT_R16G16B16A16_SFLOAT, kCSUsage, g.out);
++    if (ok) reg_img(g.out);
++  }
++
++  // Delta[0..2] images (delta[k] corresponds to gamma i = k + 4, alpha[6 - (k+4)] = alpha[2 - k])
++  const uint32_t kDTemp1 = std::max<uint32_t>(3u, kTemp);
++  const uint32_t kDTemp2 = std::max<uint32_t>(2u, kTemp);
++  for (size_t k = 0; k < 3; ++k) {
++    auto& d = delta_[k];
++    const VkExtent2D d_ext = alpha_[2 - k].out[0][0].extent;
++    d.temp1.resize(kDTemp1);
++    d.temp2.resize(kDTemp2);
++    for (uint32_t j = 0; j < kDTemp1; ++j) {
++      ok &= CreateImage(d_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, d.temp1[j]);
++      if (ok) reg_img(d.temp1[j]);
++    }
++    for (uint32_t j = 0; j < kDTemp2; ++j) {
++      ok &= CreateImage(d_ext, VK_FORMAT_R8G8B8A8_UNORM, kCSUsage, d.temp2[j]);
++      if (ok) reg_img(d.temp2[j]);
++    }
++    ok &= CreateImage(d_ext, VK_FORMAT_R16G16B16A16_SFLOAT, kCSUsage, d.out1);
++    ok &= CreateImage(d_ext, VK_FORMAT_R16G16B16A16_SFLOAT, kCSUsage, d.out2);
++    if (ok) { reg_img(d.out1); reg_img(d.out2); }
++  }
++
++  if (!ok) {
++    BootTrace("[LSFG] image allocation failed (OOM?)");
++    Shutdown(queue);
++    return false;
++  }
++
++  // Allocate & write descriptor sets
++  auto views_of = [](const std::vector<Img>& v, size_t n) {
++    std::vector<VkImageView> r;
++    r.reserve(n);
++    for (size_t i = 0; i < n; ++i) r.push_back(v[i].view);
++    return r;
++  };
++
++  // Mipmaps
++  {
++    std::vector<VkImageView> mips;
++    for (size_t i = 0; i < 7; ++i) mips.push_back(mip_imgs_[i].view);
++    for (size_t fc = 0; fc < 2; ++fc) {
++      ok &= AllocDS(pipe_mipmaps_.ds_layout, ds_mipmaps_[fc]);
++      if (ok) WriteDS(ds_mipmaps_[fc], {ubo_default_.buffer}, {samplers_[0]},
++                      {in_imgs_[fc].view}, mips);
++    }
++  }
++
++  // Alpha[0..6]
++  for (size_t lvl = 0; lvl < 7; ++lvl) {
++    auto& a = alpha_[lvl];
++    ok &= AllocDS(pipe_alpha_[0].ds_layout, a.ds[0]);
++    ok &= AllocDS(pipe_alpha_[1].ds_layout, a.ds[1]);
++    ok &= AllocDS(pipe_alpha_[2].ds_layout, a.ds[2]);
++    if (ok) {
++      WriteDS(a.ds[0], {}, {samplers_[0]}, {mip_imgs_[lvl].view}, views_of(a.temp1, kHalf));
++      WriteDS(a.ds[1], {}, {samplers_[0]}, views_of(a.temp1, kHalf), views_of(a.temp2, kHalf));
++      WriteDS(a.ds[2], {}, {samplers_[0]}, views_of(a.temp2, kHalf), views_of(a.temp3, kOut));
++    }
++    for (size_t r = 0; r < 3; ++r) {
++      ok &= AllocDS(pipe_alpha_[3].ds_layout, a.ds_last[r]);
++      if (ok) WriteDS(a.ds_last[r], {}, {samplers_[0]}, views_of(a.temp3, kOut), views_of(a.out[r], kOut));
++    }
++  }
++
++  // Beta
++  {
++    std::vector<VkImageView> bt1 = {beta_.temp1[0].view, beta_.temp1[1].view};
++    std::vector<VkImageView> bt2 = {beta_.temp2[0].view, beta_.temp2[1].view};
++    std::vector<VkImageView> bout;
++    for (size_t i = 0; i < 6; ++i) bout.push_back(beta_.out[i].view);
++
++    for (size_t r = 0; r < 3; ++r) {
++      ok &= AllocDS(pipe_beta_[0].ds_layout, beta_.ds_first[r]);
++      if (ok) {
++        std::vector<VkImageView> srvs;
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(alpha_[0].out[(r + 1) % 3][j].view);
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(alpha_[0].out[(r + 2) % 3][j].view);
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(alpha_[0].out[r % 3][j].view);
++        WriteDS(beta_.ds_first[r], {}, {samplers_[1]}, srvs, bt1);
++      }
++    }
++    for (size_t s = 0; s < 4; ++s) {
++      ok &= AllocDS(pipe_beta_[s + 1].ds_layout, beta_.ds[s]);
++    }
++    if (ok) {
++      WriteDS(beta_.ds[0], {}, {samplers_[0]}, bt1, bt2);
++      WriteDS(beta_.ds[1], {}, {samplers_[0]}, bt2, bt1);
++      WriteDS(beta_.ds[2], {}, {samplers_[0]}, bt1, bt2);
++      WriteDS(beta_.ds[3], {ubo_ts05_.buffer}, {samplers_[0]}, bt2, bout);
++    }
++  }
++
++  // Gamma[0..6]
++  for (size_t i = 0; i < 7; ++i) {
++    auto& g = gamma_[i];
++    const auto& a_out = alpha_[6 - i].out;
++    const VkImageView b_in = beta_.out[std::min<size_t>(6 - i, 5)].view;
++    const VkImageView opt_in = (i == 0) ? dummy_img_.view : gamma_[i - 1].out.view;
++    const VkBuffer ubo = (i == 0) ? ubo_ts05_first_.buffer : ubo_ts05_.buffer;
++
++    for (size_t r = 0; r < 3; ++r) {
++      ok &= AllocDS(pipe_gamma_[0].ds_layout, g.ds_first[r]);
++      if (ok) {
++        std::vector<VkImageView> srvs;
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[(r + 2) % 3][j].view);
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[r % 3][j].view);
++        srvs.push_back(opt_in);
++        WriteDS(g.ds_first[r], {ubo}, {samplers_[1], samplers_[2]}, srvs,
++                {g.temp1[0].view, g.temp1[1].view, g.temp1[2].view});
++      }
++    }
++    for (size_t s = 0; s < 4; ++s) {
++      ok &= AllocDS(pipe_gamma_[s + 1].ds_layout, g.ds[s]);
++    }
++    if (ok) {
++      WriteDS(g.ds[0], {}, {samplers_[0]}, {g.temp1[0].view, g.temp1[1].view, g.temp1[2].view},
++              views_of(g.temp2, kTemp));
++      WriteDS(g.ds[1], {}, {samplers_[0]}, views_of(g.temp2, kTemp), views_of(g.temp1, kTemp));
++      WriteDS(g.ds[2], {}, {samplers_[0]}, views_of(g.temp1, kTemp), views_of(g.temp2, kTemp));
++      auto srvs4 = views_of(g.temp2, kTemp);
++      srvs4.push_back(opt_in);
++      srvs4.push_back(b_in);
++      WriteDS(g.ds[3], {ubo}, {samplers_[0], samplers_[2]}, srvs4, {g.out.view});
++    }
++  }
++
++  // Delta[0..2]
++  for (size_t k = 0; k < 3; ++k) {
++    auto& d = delta_[k];
++    const size_t i = k + 4;  // 4, 5, 6
++    const auto& a_out = alpha_[6 - i].out;
++    const VkImageView b_in = beta_.out[6 - i].view;
++    const VkImageView opt1 = (k == 0) ? dummy_img_.view : gamma_[i - 1].out.view;
++    const VkImageView opt2 = (k == 0) ? dummy_img_.view : delta_[k - 1].out1.view;
++    const VkImageView opt3 = (k == 0) ? dummy_img_.view : delta_[k - 1].out2.view;
++    const VkBuffer ubo = (k == 0) ? ubo_ts05_first_s_.buffer : ubo_ts05_.buffer;
++
++    for (size_t r = 0; r < 3; ++r) {
++      ok &= AllocDS(pipe_delta_[0].ds_layout, d.ds_first[r]);
++      if (ok) {
++        std::vector<VkImageView> srvs;
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[(r + 2) % 3][j].view);
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[r % 3][j].view);
++        srvs.push_back(opt1);
++        WriteDS(d.ds_first[r], {ubo}, {samplers_[1], samplers_[2]}, srvs,
++                {d.temp1[0].view, d.temp1[1].view, d.temp1[2].view});
++      }
++      ok &= AllocDS(pipe_delta_[5].ds_layout, d.ds_sixth[r]);
++      if (ok) {
++        std::vector<VkImageView> srvs;
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[(r + 2) % 3][j].view);
++        for (size_t j = 0; j < kOut; ++j) srvs.push_back(a_out[r % 3][j].view);
++        srvs.push_back(opt1);
++        srvs.push_back(opt2);
++        WriteDS(d.ds_sixth[r], {ubo}, {samplers_[1], samplers_[2]}, srvs,
++                views_of(d.temp2, kTemp2));
++      }
++    }
++    ok &= AllocDS(pipe_delta_[1].ds_layout, d.ds[0]);
++    ok &= AllocDS(pipe_delta_[2].ds_layout, d.ds[1]);
++    ok &= AllocDS(pipe_delta_[3].ds_layout, d.ds[2]);
++    ok &= AllocDS(pipe_delta_[4].ds_layout, d.ds[3]);
++    ok &= AllocDS(pipe_delta_[6].ds_layout, d.ds[4]);
++    ok &= AllocDS(pipe_delta_[7].ds_layout, d.ds[5]);
++    ok &= AllocDS(pipe_delta_[8].ds_layout, d.ds[6]);
++    ok &= AllocDS(pipe_delta_[9].ds_layout, d.ds[7]);
++    if (ok) {
++      WriteDS(d.ds[0], {}, {samplers_[0]}, {d.temp1[0].view, d.temp1[1].view, d.temp1[2].view},
++              views_of(d.temp2, kTemp));
++      WriteDS(d.ds[1], {}, {samplers_[0]}, views_of(d.temp2, kTemp), views_of(d.temp1, kTemp));
++      WriteDS(d.ds[2], {}, {samplers_[0]}, views_of(d.temp1, kTemp), views_of(d.temp2, kTemp));
++      auto srvs4 = views_of(d.temp2, kTemp);
++      srvs4.push_back(opt1);
++      srvs4.push_back(b_in);
++      WriteDS(d.ds[3], {ubo}, {samplers_[0], samplers_[2]}, srvs4, {d.out1.view});
++
++      WriteDS(d.ds[4], {}, {samplers_[0]}, views_of(d.temp2, kTemp2), views_of(d.temp1, kTemp2));
++      WriteDS(d.ds[5], {}, {samplers_[0]}, views_of(d.temp1, kTemp2), views_of(d.temp2, kTemp2));
++      WriteDS(d.ds[6], {}, {samplers_[0]}, views_of(d.temp2, kTemp2), views_of(d.temp1, kTemp2));
++      auto srvs9 = views_of(d.temp1, kTemp2);
++      srvs9.push_back(opt3);
++      WriteDS(d.ds[7], {ubo}, {samplers_[0], samplers_[2]}, srvs9, {d.out2.view});
++    }
++  }
++
++  // Generate
++  for (size_t j = 0; j < 2; ++j) {
++    ok &= AllocDS(pipe_generate_.ds_layout, ds_generate_[j]);
++    if (ok) {
++      WriteDS(ds_generate_[j], {ubo_ts05_.buffer}, {samplers_[0], samplers_[2]},
++              {j == 0 ? in_imgs_[1].view : in_imgs_[0].view,
++               j == 0 ? in_imgs_[0].view : in_imgs_[1].view,
++               gamma_[6].out.view, delta_[2].out1.view, delta_[2].out2.view},
++              {out_img_.view});
++    }
++  }
++
++  if (!ok) {
++    BootTrace("[LSFG] descriptor allocation failed");
++    Shutdown(queue);
++    return false;
++  }
++
++  // One-time transition of all LSFG images from UNDEFINED -> GENERAL (and clear dummy_img_ to 0)
++  VkCommandBufferBeginInfo bi{};
++  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++  dfn.vkResetCommandPool(dev, cmd_pool_, 0);
++  dfn.vkBeginCommandBuffer(cmd_buf_, &bi);
++
++  std::vector<VkImageMemoryBarrier> init_bars;
++  init_bars.reserve(all_init_imgs.size());
++  for (VkImage img : all_init_imgs) {
++    VkImageMemoryBarrier b{};
++    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    b.srcAccessMask = 0;
++    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                      VK_ACCESS_TRANSFER_WRITE_BIT;
++    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = img;
++    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    init_bars.push_back(b);
++  }
++  dfn.vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++                           0, 0, nullptr, 0, nullptr,
++                           static_cast<uint32_t>(init_bars.size()), init_bars.data());
++
++  VkClearColorValue zero_color{};
++  VkImageSubresourceRange srr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++  dfn.vkCmdClearColorImage(cmd_buf_, dummy_img_.image, VK_IMAGE_LAYOUT_GENERAL, &zero_color, 1, &srr);
++  dfn.vkEndCommandBuffer(cmd_buf_);
++
++  dfn.vkResetFences(dev, 1, &fence_);
++  VkSubmitInfo si{};
++  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++  si.commandBufferCount = 1;
++  si.pCommandBuffers = &cmd_buf_;
++  if (dfn.vkQueueSubmit(queue, 1, &si, fence_) != VK_SUCCESS ||
++      dfn.vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
++    BootTrace("[LSFG] initial image layout transition failed");
++    Shutdown(queue);
++    return false;
++  }
++
++  initialized_ = true;
++  BootTrace("[LSFG] Initialized OK! (%zu images, mode=%s, fp16=%d, flow=%.0f%%)",
++            all_init_imgs.size(), perf_mode_ ? "PERF" : "NORMAL", use_fp16_ ? 1 : 0,
++            100.0f / flow_scale_);
++  return true;
++}
++
++bool LsfgNx2::ProcessFrame(VkImage guest_image, VkExtent2D guest_extent, VkQueue queue,
++                           float* out_fg_ms, VkSemaphore* out_wait_sem) {
++  if (out_wait_sem) *out_wait_sem = VK_NULL_HANDLE;
++  if (!initialized_ || guest_image == VK_NULL_HANDLE || queue == VK_NULL_HANDLE) {
++    return false;
++  }
++  const auto& dfn = vulkan_device_->GetFunctions();
++  const VkDevice dev = vulkan_device_->GetDevice();
++
++  // Wait for PREVIOUS frame's LSFG compute (already finished ~30-50ms ago -> ~0.0ms wait).
++  if (fence_pending_) {
++    dfn.vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX);
++    fence_pending_ = false;
++    if (ts_written_ && ts_pool_ != VK_NULL_HANDLE) {
++      uint64_t ts[2] = {0, 0};
++      if (dfn.vkGetQueryPoolResults(dev, ts_pool_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
++                                    VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
++          ts[1] > ts[0]) {
++        last_gpu_ms_ =
++            static_cast<float>(static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ts_period_ns_) * 1e-6);
++      }
++      ts_written_ = false;
++    }
++    if (done_sem_signaled_) {
++      // Previous frame aborted before consuming done_sem_; recreate cleanly to avoid signaling a signaled semaphore.
++      dfn.vkDestroySemaphore(dev, done_sem_, nullptr);
++      done_sem_ = VK_NULL_HANDLE;
++      VkSemaphoreCreateInfo smci{};
++      smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++      if (dfn.vkCreateSemaphore(dev, &smci, nullptr, &done_sem_) != VK_SUCCESS) {
++        return false;
++      }
++      done_sem_signaled_ = false;
++    }
++  }
++
++  const uint64_t fc = frame_idx_;
++  const uint32_t slot2 = static_cast<uint32_t>(fc % 2);
++  const uint32_t slot3 = static_cast<uint32_t>(fc % 3);
++  const bool do_generate = (fc >= 1);
++
++  dfn.vkResetCommandPool(dev, cmd_pool_, 0);
++  VkCommandBufferBeginInfo bi{};
++  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++  if (dfn.vkBeginCommandBuffer(cmd_buf_, &bi) != VK_SUCCESS) {
++    return false;
++  }
++  if (ts_pool_ != VK_NULL_HANDLE) {
++    dfn.vkCmdResetQueryPool(cmd_buf_, ts_pool_, 0, 2);
++    dfn.vkCmdWriteTimestamp(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ts_pool_, 0);
++  }
++
++  // 1. Blit guest_image (SHADER_READ_ONLY_OPTIMAL) -> in_imgs_[slot2] (GENERAL)
++  {
++    VkImageMemoryBarrier bars[2]{};
++    bars[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    bars[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    bars[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    bars[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    bars[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    bars[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    bars[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    bars[0].image = guest_image;
++    bars[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++    bars[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    bars[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    bars[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    bars[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++    bars[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    bars[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    bars[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    bars[1].image = in_imgs_[slot2].image;
++    bars[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++
++    dfn.vkCmdPipelineBarrier(cmd_buf_,
++                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, bars);
++
++    VkImageBlit blit{};
++    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.srcOffsets[0] = {0, 0, 0};
++    blit.srcOffsets[1] = {static_cast<int32_t>(guest_extent.width),
++                          static_cast<int32_t>(guest_extent.height), 1};
++    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.dstOffsets[0] = {0, 0, 0};
++    blit.dstOffsets[1] = {static_cast<int32_t>(extent_.width),
++                          static_cast<int32_t>(extent_.height), 1};
++    if (fn_vkCmdBlitImage_) {
++      fn_vkCmdBlitImage_(cmd_buf_, guest_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                         in_imgs_[slot2].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                         1, &blit, VK_FILTER_LINEAR);
++    } else {
++      VkImageCopy ic{};
++      ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++      ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++      ic.extent = {std::min(guest_extent.width, extent_.width), std::min(guest_extent.height, extent_.height), 1};
++      dfn.vkCmdCopyImage(cmd_buf_, guest_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                         in_imgs_[slot2].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
++    }
++
++    // Restore guest_image -> SHADER_READ_ONLY_OPTIMAL and in_imgs_[slot2] -> GENERAL
++    bars[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    bars[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    bars[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    bars[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++
++    bars[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    bars[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    bars[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    bars[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
++
++    dfn.vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                             0, 0, nullptr, 0, nullptr, 2, bars);
++  }
++
++  auto dispatch = [&](const ShaderPipe& sp, VkDescriptorSet ds, uint32_t gx, uint32_t gy) {
++    dfn.vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, sp.pipeline);
++    dfn.vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, sp.pipe_layout,
++                                0, 1, &ds, 0, nullptr);
++    dfn.vkCmdDispatch(cmd_buf_, std::max(1u, gx), std::max(1u, gy), 1);
++  };
++
++  // 2. Mipmaps
++  {
++    const auto fe = mip_imgs_[0].extent;
++    dispatch(pipe_mipmaps_, ds_mipmaps_[slot2], (fe.width + 63u) >> 6, (fe.height + 63u) >> 6);
++    ComputeBarrier(cmd_buf_);
++  }
++
++  // 3. Alpha[6..0]
++  for (int lvl = 6; lvl >= 0; --lvl) {
++    const auto& a = alpha_[static_cast<size_t>(lvl)];
++    const auto he = a.temp1[0].extent;
++    const auto qe = a.temp3[0].extent;
++    const uint32_t hx = (he.width + 7u) >> 3, hy = (he.height + 7u) >> 3;
++    const uint32_t qx = (qe.width + 7u) >> 3, qy = (qe.height + 7u) >> 3;
++
++    dispatch(pipe_alpha_[0], a.ds[0], hx, hy); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_alpha_[1], a.ds[1], hx, hy); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_alpha_[2], a.ds[2], qx, qy); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_alpha_[3], a.ds_last[slot3], qx, qy); ComputeBarrier(cmd_buf_);
++  }
++
++  // 4. Beta
++  {
++    const auto be = beta_.temp1[0].extent;
++    const uint32_t tx = (be.width + 7u) >> 3, ty = (be.height + 7u) >> 3;
++    dispatch(pipe_beta_[0], beta_.ds_first[slot3], tx, ty); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_beta_[1], beta_.ds[0], tx, ty); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_beta_[2], beta_.ds[1], tx, ty); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_beta_[3], beta_.ds[2], tx, ty); ComputeBarrier(cmd_buf_);
++    dispatch(pipe_beta_[4], beta_.ds[3], (be.width + 31u) >> 5, (be.height + 31u) >> 5);
++    ComputeBarrier(cmd_buf_);
++  }
++
++  // 5. Gamma[0..6] + Delta[0..2] + Generate
++  if (do_generate) {
++    // Ensure out_img_ is in GENERAL before generate writes it
++    if (fc >= 2) {
++      VkImageMemoryBarrier ob{};
++      ob.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++      ob.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
++      ob.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++      ob.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++      ob.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++      ob.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      ob.image = out_img_.image;
++      ob.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++      dfn.vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
++                               1, &ob);
++    }
++
++    for (size_t i = 0; i < 7; ++i) {
++      const auto& g = gamma_[i];
++      const auto ge = g.temp1[0].extent;
++      const uint32_t tx = (ge.width + 7u) >> 3, ty = (ge.height + 7u) >> 3;
++      dispatch(pipe_gamma_[0], g.ds_first[slot3], tx, ty); ComputeBarrier(cmd_buf_);
++      dispatch(pipe_gamma_[1], g.ds[0], tx, ty); ComputeBarrier(cmd_buf_);
++      dispatch(pipe_gamma_[2], g.ds[1], tx, ty); ComputeBarrier(cmd_buf_);
++      dispatch(pipe_gamma_[3], g.ds[2], tx, ty); ComputeBarrier(cmd_buf_);
++      dispatch(pipe_gamma_[4], g.ds[3], tx, ty); ComputeBarrier(cmd_buf_);
++
++      if (i >= 4) {
++        const auto& d = delta_[i - 4];
++        const auto de = d.temp1[0].extent;
++        const uint32_t dx = (de.width + 7u) >> 3, dy = (de.height + 7u) >> 3;
++        dispatch(pipe_delta_[0], d.ds_first[slot3], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[1], d.ds[0], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[2], d.ds[1], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[3], d.ds[2], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[4], d.ds[3], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[5], d.ds_sixth[slot3], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[6], d.ds[4], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[7], d.ds[5], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[8], d.ds[6], dx, dy); ComputeBarrier(cmd_buf_);
++        dispatch(pipe_delta_[9], d.ds[7], dx, dy); ComputeBarrier(cmd_buf_);
++      }
++    }
++
++    // Generate
++    dispatch(pipe_generate_, ds_generate_[slot2],
++             (extent_.width + 15u) >> 4, (extent_.height + 15u) >> 4);
++
++    // Transition out_img_ GENERAL -> SHADER_READ_ONLY_OPTIMAL for VulkanPresenter sampling
++    VkImageMemoryBarrier ob{};
++    ob.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    ob.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++    ob.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    ob.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++    ob.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    ob.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    ob.image = out_img_.image;
++    ob.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    dfn.vkCmdPipelineBarrier(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
++                             1, &ob);
++  }
++
++  if (ts_pool_ != VK_NULL_HANDLE) {
++    dfn.vkCmdWriteTimestamp(cmd_buf_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool_, 1);
++  }
++  if (dfn.vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) {
++    return false;
++  }
++
++  // Async GPU submit: signal done_sem_ for VulkanPresenter's gen_frame pass, NO post-submit vkWaitForFences!
++  dfn.vkResetFences(dev, 1, &fence_);
++  VkSubmitInfo si{};
++  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++  si.commandBufferCount = 1;
++  si.pCommandBuffers = &cmd_buf_;
++  if (do_generate && done_sem_ != VK_NULL_HANDLE) {
++    si.signalSemaphoreCount = 1;
++    si.pSignalSemaphores = &done_sem_;
++  }
++  if (dfn.vkQueueSubmit(queue, 1, &si, fence_) != VK_SUCCESS) {
++    return false;
++  }
++  fence_pending_ = true;
++  ts_written_ = (ts_pool_ != VK_NULL_HANDLE);
++  done_sem_signaled_ = (do_generate && done_sem_ != VK_NULL_HANDLE);
++
++  if (out_fg_ms) {
++    *out_fg_ms = last_gpu_ms_;
++  }
++  if (out_wait_sem && done_sem_signaled_) {
++    *out_wait_sem = done_sem_;
++  }
++  ++frame_idx_;
++  return do_generate;
++}
++
++}  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/host/vulkan/lsfg_nx2.h b/src/gpu/xenos/host/vulkan/lsfg_nx2.h
+new file mode 100644
+index 0000000..ddc92bb
+--- /dev/null
++++ b/src/gpu/xenos/host/vulkan/lsfg_nx2.h
+@@ -0,0 +1,168 @@
++#pragma once
++
++#include "gpu/xenos/host/vulkan/vulkan_instance.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace rex::gpu::vulkan {
++
++class VulkanDevice;
++
++// Native same-device LSFG 3.1 / 3.1P compute engine for Nintendo Switch 2 (OunceVK).
++// Uses our existing VulkanDevice & graphics+compute VkQueue directly (no volk, no external fd).
++class LsfgNx2 {
++ public:
++  LsfgNx2() = default;
++  ~LsfgNx2();
++
++  LsfgNx2(const LsfgNx2&) = delete;
++  LsfgNx2& operator=(const LsfgNx2&) = delete;
++
++  // Initializes or rebuilds all LSFG pipelines, images, and descriptor sets.
++  // Returns true on success. On failure, leaves engine cleanly shut down and logs reason.
++  bool Initialize(const VulkanDevice* vulkan_device, uint32_t queue_family_index,
++                  VkQueue queue, VkExtent2D extent, bool perf_mode, float flow_scale);
++
++  void Shutdown(VkQueue queue_for_idle = VK_NULL_HANDLE);
++
++  bool IsInitialized() const { return initialized_; }
++  VkExtent2D GetExtent() const { return extent_; }
++  bool IsPerfMode() const { return perf_mode_; }
++  float GetFlowScale() const { return flow_scale_; }
++  VkImageView GetGeneratedImageView() const { return out_img_.view; }
++
++  // Copies guest_image (currently in SHADER_READ_ONLY_OPTIMAL, restored to SHADER_READ_ONLY_OPTIMAL)
++  // into the 2-frame ring, runs LSFG compute passes, and populates out_img_ (in SHADER_READ_ONLY_OPTIMAL).
++  // Returns true if a new interpolated frame is ready in GetGeneratedImageView().
++  bool ProcessFrame(VkImage guest_image, VkExtent2D guest_extent, VkQueue queue, float* out_fg_ms,
++                    VkSemaphore* out_wait_sem = nullptr);
++  void MarkDoneSemaphoreConsumed() { done_sem_signaled_ = false; }
++
++ private:
++  struct Img {
++    VkImage image = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkImageView view = VK_NULL_HANDLE;
++    VkExtent2D extent{0, 0};
++    VkFormat format = VK_FORMAT_UNDEFINED;
++  };
++
++  struct Buf {
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkDeviceSize size = 0;
++  };
++
++  struct ShaderPipe {
++    VkShaderModule module = VK_NULL_HANDLE;
++    VkDescriptorSetLayout ds_layout = VK_NULL_HANDLE;
++    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
++    VkPipeline pipeline = VK_NULL_HANDLE;
++  };
++
++  struct AlphaStage {
++    std::vector<Img> temp1;  // kHalf
++    std::vector<Img> temp2;  // kHalf
++    std::vector<Img> temp3;  // kOut
++    std::array<std::vector<Img>, 3> out;  // [3][kOut]
++    std::array<VkDescriptorSet, 3> ds{};  // alpha[0..2]
++    std::array<VkDescriptorSet, 3> ds_last{};  // alpha[3] x 3 ring slots
++  };
++
++  struct BetaStage {
++    std::array<Img, 2> temp1{};
++    std::array<Img, 2> temp2{};
++    std::array<Img, 6> out{};
++    std::array<VkDescriptorSet, 3> ds_first{};  // beta[0] x 3 ring slots
++    std::array<VkDescriptorSet, 4> ds{};        // beta[1..4]
++  };
++
++  struct GammaStage {
++    std::vector<Img> temp1;  // kTemp (3 for pass 0, kTemp for passes 1..3 -> max(3, kTemp))
++    std::vector<Img> temp2;  // kTemp
++    Img out{};               // R16G16B16A16_SFLOAT
++    std::array<VkDescriptorSet, 3> ds_first{};  // gamma[0] x 3 ring slots
++    std::array<VkDescriptorSet, 4> ds{};        // gamma[1..4]
++  };
++
++  struct DeltaStage {
++    std::vector<Img> temp1;  // max(3, kTemp)
++    std::vector<Img> temp2;  // max(2, kTemp)
++    Img out1{};              // R16G16B16A16_SFLOAT
++    Img out2{};              // R16G16B16A16_SFLOAT
++    std::array<VkDescriptorSet, 3> ds_first{};  // delta[0] x 3 ring slots
++    std::array<VkDescriptorSet, 3> ds_sixth{};  // delta[5] x 3 ring slots
++    std::array<VkDescriptorSet, 8> ds{};        // delta[1..4], delta[6..9]
++  };
++
++  bool CreateImage(VkExtent2D ext, VkFormat fmt, VkImageUsageFlags usage, Img& out);
++  void DestroyImage(Img& img);
++  bool CreateUniformBuffer(const void* data, size_t size, Buf& out);
++  void DestroyBuffer(Buf& buf);
++  bool CreateSampler(VkSamplerAddressMode mode, VkCompareOp cmp, bool white_border, VkSampler& out);
++  bool CreateShaderPipe(uint32_t res_id, bool use_fp16,
++                        uint32_t cbv, uint32_t samp, uint32_t srv, uint32_t uav,
++                        ShaderPipe& out);
++  void DestroyShaderPipe(ShaderPipe& sp);
++  bool AllocDS(VkDescriptorSetLayout layout, VkDescriptorSet& out);
++  void WriteDS(VkDescriptorSet ds,
++               const std::vector<VkBuffer>& cbvs,
++               const std::vector<VkSampler>& samps,
++               const std::vector<VkImageView>& srvs,
++               const std::vector<VkImageView>& uavs);
++  void ComputeBarrier(VkCommandBuffer cmd);
++
++  const VulkanDevice* vulkan_device_ = nullptr;
++  bool initialized_ = false;
++  bool perf_mode_ = true;
++  bool use_fp16_ = false;
++  float flow_scale_ = 2.0f;
++  VkExtent2D extent_{0, 0};
++  uint64_t frame_idx_ = 0;
++
++  VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
++  VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
++  VkFence fence_ = VK_NULL_HANDLE;
++  VkSemaphore done_sem_ = VK_NULL_HANDLE;
++  VkQueryPool ts_pool_ = VK_NULL_HANDLE;
++  float ts_period_ns_ = 0.0f;
++  float last_gpu_ms_ = 0.0f;
++  bool fence_pending_ = false;
++  bool done_sem_signaled_ = false;
++  bool ts_written_ = false;
++  VkDescriptorPool ds_pool_ = VK_NULL_HANDLE;
++  PFN_vkCmdBlitImage fn_vkCmdBlitImage_ = nullptr;
++
++  // Samplers: [0]=default clamp-to-border black, [1]=clamp-to-border white, [2]=clamp-to-edge always
++  std::array<VkSampler, 3> samplers_{};
++
++  // Uniform buffers
++  Buf ubo_default_{};       // ts=0.0, firstIter=0, firstIterS=0 (mipmaps)
++  Buf ubo_ts05_{};          // ts=0.5, firstIter=0, firstIterS=0 (beta, gamma[1..6], generate)
++  Buf ubo_ts05_first_{};    // ts=0.5, firstIter=1, firstIterS=0 (gamma[0])
++  Buf ubo_ts05_first_s_{};  // ts=0.5, firstIter=0, firstIterS=1 (delta[0])
++
++  // Pipelines
++  ShaderPipe pipe_mipmaps_{};
++  std::array<ShaderPipe, 4> pipe_alpha_{};
++  std::array<ShaderPipe, 5> pipe_beta_{};
++  std::array<ShaderPipe, 5> pipe_gamma_{};
++  std::array<ShaderPipe, 10> pipe_delta_{};
++  ShaderPipe pipe_generate_{};
++
++  // Images
++  Img dummy_img_{};  // 1x1 black R16G16B16A16_SFLOAT for optional inputs
++  std::array<Img, 2> in_imgs_{};
++  Img out_img_{};
++  std::array<Img, 7> mip_imgs_{};
++  std::array<VkDescriptorSet, 2> ds_mipmaps_{};
++  std::array<VkDescriptorSet, 2> ds_generate_{};
++
++  std::array<AlphaStage, 7> alpha_{};
++  BetaStage beta_{};
++  std::array<GammaStage, 7> gamma_{};
++  std::array<DeltaStage, 3> delta_{};
++};
++
++}  // namespace rex::gpu::vulkan
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.cpp b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+index ce3cd59..826f766 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.cpp
+@@ -578,6 +578,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     REX_VK_FEATURE(shaderCullDistance)
+     REX_VK_FEATURE(sparseBinding)
+     REX_VK_FEATURE(sparseResidencyBuffer)
++    REX_VK_FEATURE(shaderStorageImageWriteWithoutFormat)
+   }
+ 
+   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+@@ -585,6 +586,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+       REX_VK_FEATURE_2(features_1_2, samplerMirrorClampToEdge);
+       REX_VK_FEATURE_2(features_1_2, uniformBufferStandardLayout);
+       REX_VK_FEATURE_2(features_1_2, scalarBlockLayout);
++      REX_VK_FEATURE_2(features_1_2, vulkanMemoryModel);
++      REX_VK_FEATURE_2(features_1_2, shaderFloat16);
++      REX_VK_FEATURE_2(features_1_2, bufferDeviceAddress);
+     }
+   } else {
+     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
+@@ -596,6 +600,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+     if (with_gpu_emulation) {
+       REX_VK_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
+       REX_VK_FEATURE_2(features_1_3, dynamicRendering);
++      REX_VK_FEATURE_2(features_1_3, synchronization2);
+     }
+   } else {
+     if (ext_1_3_KHR_dynamic_rendering) {
+@@ -673,7 +678,28 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
+   BootTrace("[boot] VulkanDevice: calling vkCreateDevice");
+   const VkResult device_create_result =
+       ifn.vkCreateDevice(physical_device, &device_create_info, nullptr, &device->device_);
+-  BootTrace("[boot] BUILD_V42 VulkanDevice: vkCreateDevice -> %d depthClamp=%d", static_cast<int>(device_create_result), device->properties_.depthClamp ? 1 : 0);
++  {
++    const u32 lsfg_mask =
++        (device->properties_.vulkanMemoryModel ? (1u << 0) : 0u) |
++        (device->properties_.shaderFloat16 ? (1u << 1) : 0u) |
++        (device->properties_.bufferDeviceAddress ? (1u << 2) : 0u) |
++        (device->properties_.synchronization2 ? (1u << 3) : 0u) |
++        (device->properties_.shaderStorageImageWriteWithoutFormat ? (1u << 4) : 0u);
++    BootTrace("[boot] BUILD_V43_LSFG VulkanDevice: vkCreateDevice -> %d depthClamp=%d lsfg_mask=0x%02X (vkMemModel=%d fp16=%d bda=%d sync2=%d storImgNoFmt=%d)",
++              static_cast<int>(device_create_result), device->properties_.depthClamp ? 1 : 0,
++              lsfg_mask,
++              device->properties_.vulkanMemoryModel ? 1 : 0,
++              device->properties_.shaderFloat16 ? 1 : 0,
++              device->properties_.bufferDeviceAddress ? 1 : 0,
++              device->properties_.synchronization2 ? 1 : 0,
++              device->properties_.shaderStorageImageWriteWithoutFormat ? 1 : 0);
++    if (!device->IsLsfgCapable()) {
++      BootTrace("[LSFG] disabled: missing Vulkan feature (need vkMemModel=%d bda=%d storImgNoFmt=%d)",
++                device->properties_.vulkanMemoryModel ? 1 : 0,
++                device->properties_.bufferDeviceAddress ? 1 : 0,
++                device->properties_.shaderStorageImageWriteWithoutFormat ? 1 : 0);
++    }
++  }
+   if (device_create_result != VK_SUCCESS) {
+     REXUI_FAIL(nullptr,
+                "Failed to create a Vulkan logical device from the physical device "
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_device.h b/src/gpu/xenos/host/vulkan/vulkan_device.h
+index d75679f..de2ef98 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_device.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_device.h
+@@ -176,8 +176,20 @@ class VulkanDevice : public rex::NonCopyable {
+     // VK_EXT_robustness2
+ 
+     bool nullDescriptor = false;
++
++    // BUILD_V43_LSFG: optional compute features queried before enabling (never fail vkCreateDevice).
++    bool shaderStorageImageWriteWithoutFormat = false;
++    bool vulkanMemoryModel = false;
++    bool shaderFloat16 = false;
++    bool bufferDeviceAddress = false;
++    bool synchronization2 = false;
+   };
+ 
++  bool IsLsfgCapable() const {
++    return properties_.vulkanMemoryModel && properties_.bufferDeviceAddress &&
++           properties_.shaderStorageImageWriteWithoutFormat;
++  }
++
+   /**
+    * Returns the properties of the core API, enabled extensions and enabled features.
+    *
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 1aa5d51..2da44a0 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -1,6 +1,20 @@
+ #if defined(__SWITCH__)
+ #include <switch.h>
++#include <cstdio>
+ extern "C" int Switch2FpsHudVisible(void);
++extern "C" int Switch2MenuIsOpen(void);
++extern "C" int Switch2MenuGetCursor(void);
++extern "C" int Switch2GetFrameGenEnabled(void);
++extern "C" int Switch2GetFgPerfMode(void);
++extern "C" int Switch2GetFgFlowScaleIdx(void);
++extern "C" int Switch2GetFpsCapEnabled(void);
++extern "C" int Switch2GetFpsCapMode(void);
++extern "C" int Switch2GetFgStatus(void);
++extern "C" void Switch2SetFgStatus(int status);
++extern "C" void Switch2ReportFgStats(float fg_ms, int active);
++extern "C" float Switch2GetFgLastMs(void);
++extern "C" int Switch2GetFgActive(void);
++extern "C" int Switch2LsfgCheckDll(void);
+ #endif
+ extern "C" void BootTrace(const char* fmt, ...);
+ /**
+@@ -125,6 +139,10 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
+ 
+ VulkanPresenter::~VulkanPresenter() {
+   paint_context_.DestroySwapchainAndVulkanSurface();
++  if (lsfg_nx2_) {
++    lsfg_nx2_->Shutdown();
++    lsfg_nx2_.reset();
++  }
+ 
+   ui_submission_tracker_.Shutdown();
+   guest_output_image_refresher_submission_tracker_.Shutdown();
+@@ -1010,10 +1028,371 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+   return true;
+ }
+ 
++#if defined(__SWITCH__)
++namespace {
++
++// Crisp 3x5 uppercase ASCII bitmap glyphs for zero-shader vkCmdClearAttachments rendering.
++const uint8_t* GetGlyph3x5(char c) {
++  if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
++  static constexpr uint8_t kBlank[5] = {0, 0, 0, 0, 0};
++  static constexpr uint8_t kDigits[10][5] = {
++      {0b111, 0b101, 0b101, 0b101, 0b111},  // 0
++      {0b010, 0b110, 0b010, 0b010, 0b111},  // 1
++      {0b111, 0b001, 0b111, 0b100, 0b111},  // 2
++      {0b111, 0b001, 0b111, 0b001, 0b111},  // 3
++      {0b101, 0b101, 0b111, 0b001, 0b001},  // 4
++      {0b111, 0b100, 0b111, 0b001, 0b111},  // 5
++      {0b111, 0b100, 0b111, 0b101, 0b111},  // 6
++      {0b111, 0b001, 0b001, 0b010, 0b010},  // 7
++      {0b111, 0b101, 0b111, 0b101, 0b111},  // 8
++      {0b111, 0b101, 0b111, 0b001, 0b111},  // 9
++  };
++  static constexpr uint8_t kAlpha[26][5] = {
++      {0b010, 0b101, 0b111, 0b101, 0b101},  // A
++      {0b110, 0b101, 0b110, 0b101, 0b110},  // B
++      {0b111, 0b100, 0b100, 0b100, 0b111},  // C
++      {0b110, 0b101, 0b101, 0b101, 0b110},  // D
++      {0b111, 0b100, 0b110, 0b100, 0b111},  // E
++      {0b111, 0b100, 0b110, 0b100, 0b100},  // F
++      {0b111, 0b100, 0b101, 0b101, 0b111},  // G
++      {0b101, 0b101, 0b111, 0b101, 0b101},  // H
++      {0b111, 0b010, 0b010, 0b010, 0b111},  // I
++      {0b001, 0b001, 0b001, 0b101, 0b111},  // J
++      {0b101, 0b101, 0b110, 0b101, 0b101},  // K
++      {0b100, 0b100, 0b100, 0b100, 0b111},  // L
++      {0b101, 0b111, 0b111, 0b101, 0b101},  // M
++      {0b111, 0b101, 0b101, 0b101, 0b101},  // N
++      {0b111, 0b101, 0b101, 0b101, 0b111},  // O
++      {0b111, 0b101, 0b111, 0b100, 0b100},  // P
++      {0b111, 0b101, 0b101, 0b111, 0b001},  // Q
++      {0b110, 0b101, 0b110, 0b101, 0b101},  // R
++      {0b111, 0b100, 0b111, 0b001, 0b111},  // S
++      {0b111, 0b010, 0b010, 0b010, 0b010},  // T
++      {0b101, 0b101, 0b101, 0b101, 0b111},  // U
++      {0b101, 0b101, 0b101, 0b101, 0b010},  // V
++      {0b101, 0b101, 0b111, 0b111, 0b101},  // W
++      {0b101, 0b101, 0b010, 0b101, 0b101},  // X
++      {0b101, 0b101, 0b010, 0b010, 0b010},  // Y
++      {0b111, 0b001, 0b010, 0b100, 0b111},  // Z
++  };
++  static constexpr uint8_t kDot[5]    = {0b000, 0b000, 0b000, 0b000, 0b010};
++  static constexpr uint8_t kColon[5]  = {0b000, 0b010, 0b000, 0b010, 0b000};
++  static constexpr uint8_t kDash[5]   = {0b000, 0b000, 0b111, 0b000, 0b000};
++  static constexpr uint8_t kPlus[5]   = {0b000, 0b010, 0b111, 0b010, 0b000};
++  static constexpr uint8_t kSlash[5]  = {0b001, 0b001, 0b010, 0b100, 0b100};
++  static constexpr uint8_t kLParen[5] = {0b010, 0b100, 0b100, 0b100, 0b010};
++  static constexpr uint8_t kRParen[5] = {0b010, 0b001, 0b001, 0b001, 0b010};
++  static constexpr uint8_t kPct[5]    = {0b101, 0b001, 0b010, 0b100, 0b101};
++  static constexpr uint8_t kGt[5]     = {0b100, 0b010, 0b001, 0b010, 0b100};
++
++  if (c >= '0' && c <= '9') return kDigits[c - '0'];
++  if (c >= 'A' && c <= 'Z') return kAlpha[c - 'A'];
++  switch (c) {
++    case '.': return kDot;
++    case ':': return kColon;
++    case '-': return kDash;
++    case '+': return kPlus;
++    case '/': return kSlash;
++    case '(': return kLParen;
++    case ')': return kRParen;
++    case '%': return kPct;
++    case '>': return kGt;
++    default: return kBlank;
++  }
++}
++
++void DrawBox(const VulkanDevice::Functions& dfn, VkCommandBuffer cmd,
++             int32_t x, int32_t y, uint32_t w, uint32_t h,
++             float r, float g, float b) {
++  VkClearAttachment att{};
++  att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  att.colorAttachment = 0;
++  att.clearValue.color.float32[0] = r;
++  att.clearValue.color.float32[1] = g;
++  att.clearValue.color.float32[2] = b;
++  att.clearValue.color.float32[3] = 1.0f;
++  VkClearRect rect{};
++  rect.rect.offset = {x, y};
++  rect.rect.extent = {w, h};
++  rect.layerCount = 1;
++  dfn.vkCmdClearAttachments(cmd, 1, &att, 1, &rect);
++}
++
++void DrawText3x5(const VulkanDevice::Functions& dfn, VkCommandBuffer cmd,
++                 int32_t x, int32_t y, int32_t scale, const char* text,
++                 float r, float g, float b, uint32_t sw_w, uint32_t sw_h) {
++  if (!text || !*text) return;
++  VkClearAttachment att{};
++  att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  att.colorAttachment = 0;
++  att.clearValue.color.float32[0] = r;
++  att.clearValue.color.float32[1] = g;
++  att.clearValue.color.float32[2] = b;
++  att.clearValue.color.float32[3] = 1.0f;
++
++  VkClearRect rects[256];
++  uint32_t count = 0;
++  int32_t cx = x;
++  for (const char* p = text; *p; ++p) {
++    const uint8_t* gl = GetGlyph3x5(*p);
++    for (int32_t row = 0; row < 5; ++row) {
++      for (int32_t col = 0; col < 3; ++col) {
++        if (gl[row] & (1u << (2 - col))) {
++          const int32_t px = cx + col * scale;
++          const int32_t py = y + row * scale;
++          if (px >= 0 && py >= 0 &&
++              static_cast<uint32_t>(px + scale) <= sw_w &&
++              static_cast<uint32_t>(py + scale) <= sw_h) {
++            if (count == 256u) {
++              dfn.vkCmdClearAttachments(cmd, 1, &att, count, rects);
++              count = 0;
++            }
++            VkClearRect& rc = rects[count++];
++            rc.rect.offset = {px, py};
++            rc.rect.extent = {static_cast<uint32_t>(scale), static_cast<uint32_t>(scale)};
++            rc.baseArrayLayer = 0;
++            rc.layerCount = 1;
++          }
++        }
++      }
++    }
++    cx += 4 * scale;
++  }
++  if (count) {
++    dfn.vkCmdClearAttachments(cmd, 1, &att, count, rects);
++  }
++}
++
++void DrawSwitch2Overlay(const VulkanDevice::Functions& dfn, VkCommandBuffer cmd,
++                        VkExtent2D sw_ext) {
++  const uint32_t sw_w = sw_ext.width;
++  const uint32_t sw_h = sw_ext.height;
++  if (sw_w < 320 || sw_h < 200) return;
++
++  // Always update presented FPS rolling window
++  static uint64_t s_fps_win_tick = 0;
++  static uint32_t s_fps_frames = 0;
++  static uint32_t s_fps_x10 = 0;
++  const uint64_t now_tick = armGetSystemTick();
++  const uint64_t tick_freq = armGetSystemTickFreq();
++  if (!s_fps_win_tick) {
++    s_fps_win_tick = now_tick;
++  } else {
++    ++s_fps_frames;
++    const uint64_t elapsed = now_tick - s_fps_win_tick;
++    if (tick_freq && elapsed >= tick_freq / 4ULL) {
++      s_fps_x10 = static_cast<uint32_t>(
++          (static_cast<uint64_t>(s_fps_frames) * tick_freq * 10ULL) / elapsed);
++      if (s_fps_x10 > 9999u) s_fps_x10 = 9999u;
++      s_fps_win_tick = now_tick;
++      s_fps_frames = 0;
++    }
++  }
++
++  // 1. FPS HUD (top-left)
++  if (Switch2FpsHudVisible()) {
++    const uint32_t whole = s_fps_x10 / 10u;
++    const uint32_t frac = s_fps_x10 % 10u;
++    const bool fg_active = Switch2GetFgActive() != 0;
++    char hud_buf[64];
++    if (fg_active) {
++      const uint32_t base_fps = whole / 2u;
++      std::snprintf(hud_buf, sizeof(hud_buf), "FPS: %u (%uX2) FG: %.1fMS",
++                    whole, base_fps, static_cast<double>(Switch2GetFgLastMs()));
++    } else {
++      std::snprintf(hud_buf, sizeof(hud_buf), "%u.%u FPS", whole, frac);
++    }
++    constexpr int32_t kScale = 3;
++    const int32_t len = static_cast<int32_t>(std::strlen(hud_buf));
++    const uint32_t bw = static_cast<uint32_t>(len * 4 * kScale + 12);
++    const uint32_t bh = static_cast<uint32_t>(5 * kScale + 12);
++    DrawBox(dfn, cmd, 10, 10, bw, bh, 0.04f, 0.04f, 0.07f);
++    float fr = 1.0f, fg = 0.32f, fb = 0.20f;
++    if (whole >= 28u) { fr = 0.15f; fg = 0.95f; fb = 0.30f; }
++    else if (whole >= 18u) { fr = 0.98f; fg = 0.85f; fb = 0.15f; }
++    DrawText3x5(dfn, cmd, 16, 16, kScale, hud_buf, fr, fg, fb, sw_w, sw_h);
++  }
++
++  // 2. Project Spider Overlay Menu (toggled by L + R + Down)
++  if (Switch2MenuIsOpen()) {
++    constexpr int32_t kScale = 3;
++    constexpr int32_t kLineH = 26;
++    constexpr uint32_t kBoxW = 460;
++    constexpr uint32_t kBoxH = 256;
++    const int32_t bx = static_cast<int32_t>((sw_w > kBoxW) ? (sw_w - kBoxW) / 2 : 8);
++    const int32_t by = static_cast<int32_t>((sw_h > kBoxH) ? (sw_h - kBoxH) / 2 : 48);
++
++    // Outer accent border + dark panel background
++    DrawBox(dfn, cmd, bx - 3, by - 3, kBoxW + 6, kBoxH + 6, 0.12f, 0.55f, 0.88f);
++    DrawBox(dfn, cmd, bx, by, kBoxW, kBoxH, 0.05f, 0.06f, 0.10f);
++    // Title bar
++    DrawBox(dfn, cmd, bx, by, kBoxW, 34, 0.09f, 0.14f, 0.24f);
++    DrawText3x5(dfn, cmd, bx + 14, by + 10, kScale, "PROJECT SPIDER MENU (V45 FINAL)",
++                0.35f, 0.85f, 1.0f, sw_w, sw_h);
++
++    const int cur = Switch2MenuGetCursor();
++    const int fg_on = Switch2GetFrameGenEnabled();
++    const int fg_st = Switch2GetFgStatus();
++    const char* fg_val = "OFF";
++    if (fg_on) {
++      switch (fg_st) {
++        case 1: fg_val = "LOADING"; break;
++        case 2: fg_val = "NO DLL"; break;
++        case 3: fg_val = "NO VK FEAT"; break;
++        case 4: fg_val = "INIT ERR"; break;
++        default: fg_val = "2X"; break;
++      }
++    }
++    const char* mode_val = Switch2GetFgPerfMode() ? "PERF" : "NORMAL";
++    static const char* kFlowVals[3] = {"25%", "50%", "75%"};
++    const int flow_idx = std::clamp(Switch2GetFgFlowScaleIdx(), 0, 2);
++    static const char* kCapVals[2] = {"30 FPS", "UNCAPPED"};
++    const char* cap_val = kCapVals[std::clamp(Switch2GetFpsCapMode(), 0, 1)];
++    const char* hud_val = Switch2FpsHudVisible() ? "ON" : "OFF";
++
++    char rows[5][48];
++    std::snprintf(rows[0], sizeof(rows[0]), "%c 1. FRAME GEN:  %s", cur == 0 ? '>' : ' ', fg_val);
++    std::snprintf(rows[1], sizeof(rows[1]), "%c 2. FG MODE:    %s", cur == 1 ? '>' : ' ', mode_val);
++    std::snprintf(rows[2], sizeof(rows[2]), "%c 3. FLOW SCALE: %s", cur == 2 ? '>' : ' ', kFlowVals[flow_idx]);
++    std::snprintf(rows[3], sizeof(rows[3]), "%c 4. FPS CAP:    %s", cur == 3 ? '>' : ' ', cap_val);
++    std::snprintf(rows[4], sizeof(rows[4]), "%c 5. FPS HUD:    %s", cur == 4 ? '>' : ' ', hud_val);
++
++    for (int i = 0; i < 5; ++i) {
++      const int32_t ry = by + 46 + i * kLineH;
++      if (i == cur) {
++        DrawBox(dfn, cmd, bx + 8, ry - 4, kBoxW - 16, 22, 0.14f, 0.24f, 0.38f);
++        DrawText3x5(dfn, cmd, bx + 16, ry, kScale, rows[i], 1.0f, 0.92f, 0.25f, sw_w, sw_h);
++      } else {
++        DrawText3x5(dfn, cmd, bx + 16, ry, kScale, rows[i], 0.88f, 0.90f, 0.94f, sw_w, sw_h);
++      }
++    }
++
++    // Footer
++    DrawBox(dfn, cmd, bx + 8, by + kBoxH - 46, kBoxW - 16, 1, 0.20f, 0.35f, 0.50f);
++    DrawText3x5(dfn, cmd, bx + 16, by + kBoxH - 38, 2,
++                "D-PAD: NAV/SET    L+R+DOWN: CLOSE",
++                0.65f, 0.78f, 0.90f, sw_w, sw_h);
++    DrawText3x5(dfn, cmd, bx + 16, by + kBoxH - 20, 2,
++                "PORT MADE BY CATLANTERN WITH GROK BOT",
++                0.98f, 0.80f, 0.30f, sw_w, sw_h);
++  }
++}
++
++}  // namespace
++#endif
++
+ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
+   if (HostGpuPaused()) {
+     return PaintResult::kNotPresented;
+   }
++
++  const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
++  const VkDevice device = vulkan_device_->GetDevice();
++
++  // Consume guest output image once before the present pass loop (supports 2-pass LSFG 2X).
++  GuestOutputProperties guest_output_properties;
++  GuestOutputPaintConfig guest_output_paint_config;
++  std::shared_ptr<GuestOutputImage> guest_output_image;
++  {
++    u32 guest_output_mailbox_index;
++    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
++        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
++    if (guest_output_mailbox_index != UINT32_MAX) {
++      REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
++      guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
++    }
++  }
++
++  bool has_lsfg_generated_frame = false;
++  VkSemaphore lsfg_wait_semaphore = VK_NULL_HANDLE;
++#if defined(__SWITCH__)
++  if (guest_output_image) {
++    const bool fg_enabled = Switch2GetFrameGenEnabled() != 0;
++    if (fg_enabled) {
++      if (!vulkan_device_->IsLsfgCapable()) {
++        Switch2SetFgStatus(3);
++        Switch2ReportFgStats(0.0f, 0);
++      } else {
++        const int dll_ok = Switch2LsfgCheckDll();
++        if (dll_ok == 0) {
++          Switch2SetFgStatus(2);  // NO DLL
++          Switch2ReportFgStats(0.0f, 0);
++        } else if (dll_ok < 0) {
++          Switch2SetFgStatus(4);  // INIT ERR
++          Switch2ReportFgStats(0.0f, 0);
++        } else {
++          static constexpr float kFlowDivs[3] = {4.0f, 2.0f, 1.333333f};
++          const bool want_perf = Switch2GetFgPerfMode() != 0;
++          const int flow_idx = std::clamp(Switch2GetFgFlowScaleIdx(), 0, 2);
++          const float want_flow = kFlowDivs[flow_idx];
++          const VkExtent2D gext = guest_output_image->GetExtent();
++          const bool need_init = !lsfg_nx2_ || !lsfg_nx2_->IsInitialized() ||
++                                 lsfg_nx2_->GetExtent().width != gext.width ||
++                                 lsfg_nx2_->GetExtent().height != gext.height ||
++                                 lsfg_nx2_->IsPerfMode() != want_perf ||
++                                 std::fabs(lsfg_nx2_->GetFlowScale() - want_flow) > 0.01f;
++          if (need_init) {
++            Switch2SetFgStatus(1);  // LOADING
++            paint_context_.submission_tracker.AwaitAllSubmissionsCompletion();
++            if (!lsfg_nx2_) {
++              lsfg_nx2_ = std::make_unique<LsfgNx2>();
++            }
++            const u32 qf = vulkan_device_->GetQueueFamilyGraphicsCompute();
++            const VulkanDevice::Queue::Acquisition q_acq = vulkan_device_->AcquireQueue(qf, 0);
++            if (lsfg_nx2_->Initialize(vulkan_device_, qf, q_acq.GetQueue(), gext, want_perf,
++                                      want_flow)) {
++              Switch2SetFgStatus(0);
++            } else {
++              Switch2SetFgStatus(4);  // INIT ERR
++            }
++          }
++          if (lsfg_nx2_ && lsfg_nx2_->IsInitialized()) {
++            // Async LSFG compute: previous gen_frame pass was cur_sub - 2 (already done), and same-queue barrier orders out_img_.
++            const u64 cur_sub = paint_context_.submission_tracker.GetCurrentSubmission();
++            if (cur_sub >= 2) {
++              paint_context_.submission_tracker.AwaitSubmissionCompletion(cur_sub - 2);
++            }
++            float fg_ms = 0.0f;
++            const u32 qf = vulkan_device_->GetQueueFamilyGraphicsCompute();
++            const VulkanDevice::Queue::Acquisition q_acq = vulkan_device_->AcquireQueue(qf, 0);
++            has_lsfg_generated_frame = lsfg_nx2_->ProcessFrame(
++                guest_output_image->GetImage(), gext, q_acq.GetQueue(), &fg_ms,
++                &lsfg_wait_semaphore);
++            Switch2ReportFgStats(fg_ms, has_lsfg_generated_frame ? 1 : 0);
++            if (has_lsfg_generated_frame) {
++              VkDescriptorImageInfo lsfg_img_info{};
++              lsfg_img_info.sampler = VK_NULL_HANDLE;
++              lsfg_img_info.imageView = lsfg_nx2_->GetGeneratedImageView();
++              lsfg_img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++              VkWriteDescriptorSet lsfg_write{};
++              lsfg_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++              lsfg_write.dstSet = paint_context_.guest_output_descriptor_sets
++                                      [PaintContext::kGuestOutputDescriptorSetLsfgGenerated];
++              lsfg_write.dstBinding = 0;
++              lsfg_write.descriptorCount = 1;
++              lsfg_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++              lsfg_write.pImageInfo = &lsfg_img_info;
++              dfn.vkUpdateDescriptorSets(device, 1, &lsfg_write, 0, nullptr);
++            }
++          }
++        }
++      }
++    } else {
++      if (lsfg_nx2_ && lsfg_nx2_->IsInitialized()) {
++        paint_context_.submission_tracker.AwaitAllSubmissionsCompletion();
++        const u32 qf = vulkan_device_->GetQueueFamilyGraphicsCompute();
++        const VulkanDevice::Queue::Acquisition q_acq = vulkan_device_->AcquireQueue(qf, 0);
++        lsfg_nx2_->Shutdown(q_acq.GetQueue());
++      }
++      Switch2ReportFgStats(0.0f, 0);
++    }
++  }
++#endif
++
++  const int total_present_passes = has_lsfg_generated_frame ? 2 : 1;
++  PaintResult final_result = PaintResult::kPresented;
++  for (int lsfg_pass = 0; lsfg_pass < total_present_passes; ++lsfg_pass) {
++  const bool is_lsfg_generated_pass = (has_lsfg_generated_frame && lsfg_pass == 0);
+   u64 current_paint_submission_index = paint_context_.submission_tracker.GetCurrentSubmission();
+   u64 paint_submission_count = static_cast<u64>(paint_context_.submissions.size());
+   if (current_paint_submission_index >= paint_submission_count) {
+@@ -1023,9 +1402,6 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   const PaintContext::Submission& paint_submission =
+       *paint_context_.submissions[current_paint_submission_index % paint_submission_count];
+ 
+-  const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
+-  const VkDevice device = vulkan_device_->GetDevice();
+-
+   VkCommandPool draw_command_pool = paint_submission.GetDrawCommandPool();
+   if (dfn.vkResetCommandPool(device, draw_command_pool, 0) != VK_SUCCESS) {
+     REXUI_FAIL(PaintResult::kNotPresented,
+@@ -1104,19 +1480,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+ 
+   bool swapchain_image_pass_begun = false;
+ 
+-  GuestOutputProperties guest_output_properties;
+-  GuestOutputPaintConfig guest_output_paint_config;
+-  std::shared_ptr<GuestOutputImage> guest_output_image;
+-  {
+-    u32 guest_output_mailbox_index;
+-    std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+-        guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+-    if (guest_output_mailbox_index != UINT32_MAX) {
+-      REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+-      guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+-    }
+-    // Holding the reference makes leaving the consumer critical section safe.
+-  }
++  // guest_output_image already consumed above the present pass loop.
+ 
+   if (guest_output_image) {
+     VkExtent2D max_framebuffer_extent =
+@@ -1264,9 +1628,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+             guest_output_paint_pipeline_layouts_[guest_output_paint_pipeline_layout_index];
+ 
+         PaintContext::GuestOutputDescriptorSet effect_src_descriptor_set =
+-            static_cast<PaintContext::GuestOutputDescriptorSet>(
+-                PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
+-                guest_output_image_paint_ref_index);
++            is_lsfg_generated_pass
++                ? PaintContext::kGuestOutputDescriptorSetLsfgGenerated
++                : static_cast<PaintContext::GuestOutputDescriptorSet>(
++                      PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
++                      guest_output_image_paint_ref_index);
+         dfn.vkCmdBindDescriptorSets(
+             draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+             guest_output_paint_pipeline_layout, 0, 1,
+@@ -1368,123 +1734,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   }
+ 
+ #if defined(__SWITCH__)
+-  // BUILD_V42: lightweight on-screen FPS counter drawn with vkCmdClearAttachments (zero shaders/ImGui).
+-  // BUILD_V42 final: hidden by default, toggled with L + R + Plus (see switch2_input_driver.cpp).
+-  if (Switch2FpsHudVisible()) {
+-    static uint64_t s_fps_win_tick = 0;
+-    static uint32_t s_fps_frames = 0;
+-    static uint32_t s_fps_x10 = 0;
+-    const uint64_t now_tick = armGetSystemTick();
+-    const uint64_t tick_freq = armGetSystemTickFreq();
+-    if (!s_fps_win_tick) {
+-      s_fps_win_tick = now_tick;
+-    } else {
+-      ++s_fps_frames;
+-      const uint64_t elapsed = now_tick - s_fps_win_tick;
+-      if (tick_freq && elapsed >= tick_freq / 4ULL) {
+-        s_fps_x10 = static_cast<uint32_t>((static_cast<uint64_t>(s_fps_frames) * tick_freq * 10ULL) / elapsed);
+-        if (s_fps_x10 > 999u) s_fps_x10 = 999u;
+-        s_fps_win_tick = now_tick;
+-        s_fps_frames = 0;
+-      }
+-    }
+-    const uint32_t sw_w = paint_context_.swapchain_extent.width;
+-    const uint32_t sw_h = paint_context_.swapchain_extent.height;
+-    if (sw_w >= 160 && sw_h >= 60) {
+-      static constexpr uint8_t kGlyphs[14][5] = {
+-          {0b111, 0b101, 0b101, 0b101, 0b111},
+-          {0b010, 0b110, 0b010, 0b010, 0b111},
+-          {0b111, 0b001, 0b111, 0b100, 0b111},
+-          {0b111, 0b001, 0b111, 0b001, 0b111},
+-          {0b101, 0b101, 0b111, 0b001, 0b001},
+-          {0b111, 0b100, 0b111, 0b001, 0b111},
+-          {0b111, 0b100, 0b111, 0b101, 0b111},
+-          {0b111, 0b001, 0b001, 0b010, 0b010},
+-          {0b111, 0b101, 0b111, 0b101, 0b111},
+-          {0b111, 0b101, 0b111, 0b001, 0b111},
+-          {0b000, 0b000, 0b000, 0b000, 0b010},
+-          {0b111, 0b100, 0b110, 0b100, 0b100},
+-          {0b111, 0b101, 0b111, 0b100, 0b100},
+-          {0b111, 0b100, 0b111, 0b001, 0b111},
+-      };
+-      const uint32_t whole = s_fps_x10 / 10u;
+-      const uint32_t frac  = s_fps_x10 % 10u;
+-      uint8_t chars[8];
+-      uint32_t nchars = 0;
+-      if (whole >= 10u) chars[nchars++] = static_cast<uint8_t>((whole / 10u) % 10u);
+-      chars[nchars++] = static_cast<uint8_t>(whole % 10u);
+-      chars[nchars++] = 10u;
+-      chars[nchars++] = static_cast<uint8_t>(frac);
+-      chars[nchars++] = 11u;
+-      chars[nchars++] = 12u;
+-      chars[nchars++] = 13u;
+-
+-      constexpr int32_t kScale = 4;
+-      constexpr int32_t kOriginX = 16;
+-      constexpr int32_t kOriginY = 16;
+-      constexpr int32_t kPad = 6;
+-      const int32_t text_w = static_cast<int32_t>(nchars) * (4 * kScale) - kScale + (2 * kScale);
+-      const int32_t text_h = 5 * kScale;
+-
+-      VkClearAttachment bg_att{};
+-      bg_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+-      bg_att.colorAttachment = 0;
+-      bg_att.clearValue.color.float32[0] = 0.04f;
+-      bg_att.clearValue.color.float32[1] = 0.04f;
+-      bg_att.clearValue.color.float32[2] = 0.06f;
+-      bg_att.clearValue.color.float32[3] = 1.0f;
+-      VkClearRect bg_rect{};
+-      bg_rect.rect.offset.x = kOriginX - kPad;
+-      bg_rect.rect.offset.y = kOriginY - kPad;
+-      bg_rect.rect.extent.width = static_cast<uint32_t>(text_w + 2 * kPad);
+-      bg_rect.rect.extent.height = static_cast<uint32_t>(text_h + 2 * kPad);
+-      bg_rect.layerCount = 1;
+-      dfn.vkCmdClearAttachments(draw_command_buffer, 1, &bg_att, 1, &bg_rect);
+-
+-      VkClearAttachment fg_att{};
+-      fg_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+-      fg_att.colorAttachment = 0;
+-      if (whole >= 28u) {
+-        fg_att.clearValue.color.float32[0] = 0.15f;
+-        fg_att.clearValue.color.float32[1] = 0.95f;
+-        fg_att.clearValue.color.float32[2] = 0.30f;
+-      } else if (whole >= 18u) {
+-        fg_att.clearValue.color.float32[0] = 0.98f;
+-        fg_att.clearValue.color.float32[1] = 0.85f;
+-        fg_att.clearValue.color.float32[2] = 0.15f;
+-      } else {
+-        fg_att.clearValue.color.float32[0] = 1.00f;
+-        fg_att.clearValue.color.float32[1] = 0.32f;
+-        fg_att.clearValue.color.float32[2] = 0.20f;
+-      }
+-      fg_att.clearValue.color.float32[3] = 1.0f;
+-
+-      VkClearRect rects[128];
+-      uint32_t rect_count = 0;
+-      int32_t cx = kOriginX;
+-      for (uint32_t ci = 0; ci < nchars; ++ci) {
+-        if (ci == nchars - 3u) cx += 2 * kScale;
+-        const uint8_t* g = kGlyphs[chars[ci]];
+-        for (int32_t row = 0; row < 5; ++row) {
+-          for (int32_t col = 0; col < 3; ++col) {
+-            if ((g[row] & (1u << (2 - col))) && rect_count < 128u) {
+-              VkClearRect& r = rects[rect_count++];
+-              r.rect.offset.x = cx + col * kScale;
+-              r.rect.offset.y = kOriginY + row * kScale;
+-              r.rect.extent.width = kScale;
+-              r.rect.extent.height = kScale;
+-              r.baseArrayLayer = 0;
+-              r.layerCount = 1;
+-            }
+-          }
+-        }
+-        cx += 4 * kScale;
+-      }
+-      if (rect_count) {
+-        dfn.vkCmdClearAttachments(draw_command_buffer, 1, &fg_att, rect_count, rects);
+-      }
+-    }
+-  }
++  DrawSwitch2Overlay(dfn, draw_command_buffer, paint_context_.swapchain_extent);
+ #endif
+   dfn.vkCmdEndRenderPass(draw_command_buffer);
+ 
+@@ -1495,7 +1745,9 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   u32 command_buffer_count = 0;
+   // UI setup command buffers are accessed only when execute_ui_drawers identifies the UI thread.
+   size_t ui_setup_command_buffer_index =
+-      execute_ui_drawers ? paint_context_.ui_setup_command_buffer_current_index : SIZE_MAX;
++      (!is_lsfg_generated_pass && execute_ui_drawers)
++          ? paint_context_.ui_setup_command_buffer_current_index
++          : SIZE_MAX;
+   if (ui_setup_command_buffer_index != SIZE_MAX) {
+     PaintContext::UISetupCommandBuffer& ui_setup_command_buffer =
+         paint_context_.ui_setup_command_buffers[ui_setup_command_buffer_index];
+@@ -1507,12 +1759,16 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   command_buffers[command_buffer_count++] = draw_command_buffer;
+   VkSemaphore present_semaphore =
+       paint_context_.swapchain_present_semaphores[swapchain_image_index];
++  VkSemaphore wait_semaphores[2] = {acquire_semaphore, lsfg_wait_semaphore};
++  VkPipelineStageFlags wait_stages[2] = {acquire_semaphore_wait_stage,
++                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT};
++  const bool wait_lsfg_sem = (is_lsfg_generated_pass && lsfg_wait_semaphore != VK_NULL_HANDLE);
+   VkSubmitInfo submit_info;
+   submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+   submit_info.pNext = nullptr;
+-  submit_info.waitSemaphoreCount = 1;
+-  submit_info.pWaitSemaphores = &acquire_semaphore;
+-  submit_info.pWaitDstStageMask = &acquire_semaphore_wait_stage;
++  submit_info.waitSemaphoreCount = wait_lsfg_sem ? 2u : 1u;
++  submit_info.pWaitSemaphores = wait_semaphores;
++  submit_info.pWaitDstStageMask = wait_stages;
+   submit_info.commandBufferCount = command_buffer_count;
+   submit_info.pCommandBuffers = command_buffers;
+   submit_info.signalSemaphoreCount = 1;
+@@ -1530,6 +1786,10 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+           vulkan_device_->AcquireQueue(vulkan_device_->GetQueueFamilyGraphicsCompute(), 0);
+       submit_result = dfn.vkQueueSubmit(queue_acquisition.GetQueue(), 1, &submit_info,
+                                         fence_acquisition.GetFence());
++      if (submit_result == VK_SUCCESS && wait_lsfg_sem && lsfg_nx2_) {
++        lsfg_nx2_->MarkDoneSemaphoreConsumed();
++        lsfg_wait_semaphore = VK_NULL_HANDLE;
++      }
+       if (ui_fence_acquisition.GetFence() != VK_NULL_HANDLE && submit_result == VK_SUCCESS) {
+         if (dfn.vkQueueSubmit(queue_acquisition.GetQueue(), 0, nullptr,
+                               ui_fence_acquisition.GetFence()) != VK_SUCCESS) {
+@@ -1576,7 +1836,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     }
+     if (present_count == 1 || present_count == 2 || present_count == 10 || present_count == 60 ||
+         (present_count % 300) == 0 || present_result != VK_SUCCESS) {
+-      BootTrace("[boot] BUILD_V42 Present #%u vkQueuePresentKHR=%d has_guest_img=%d (total_guest=%u) extent=%ux%u",
++      BootTrace("[boot] BUILD_V45_FINAL Present #%u vkQueuePresentKHR=%d has_guest_img=%d (total_guest=%u) extent=%ux%u",
+                 present_count, static_cast<int>(present_result), guest_output_image ? 1 : 0,
+                 guest_img_count, paint_context_.swapchain_extent.width,
+                 paint_context_.swapchain_extent.height);
+@@ -1585,7 +1845,35 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+ #endif
+   switch (present_result) {
+     case VK_SUCCESS:
+-      return PaintResult::kPresented;
++      final_result = PaintResult::kPresented;
++#if defined(__SWITCH__)
++      // BUILD_V45_FINAL: half-frame pacing between gen_frame and curr_frame (only when FG 2X generated).
++      if (is_lsfg_generated_pass) {
++        const uint64_t t_gen_present_ns = armTicksToNs(armGetSystemTick());
++        static uint64_t s_prev_gen_ns = 0;
++        static double s_avg_interval_ns = 33333333.0;
++        if (s_prev_gen_ns && t_gen_present_ns > s_prev_gen_ns) {
++          const double dt = static_cast<double>(t_gen_present_ns - s_prev_gen_ns);
++          if (dt < 200000000.0) s_avg_interval_ns = s_avg_interval_ns * 0.9 + dt * 0.1;
++        }
++        s_prev_gen_ns = t_gen_present_ns;
++        uint64_t half_interval_ns;
++        const int cap_mode = Switch2GetFpsCapMode();
++        if (cap_mode == 0) {
++          half_interval_ns = 16666667ULL;
++        } else {
++          half_interval_ns = static_cast<uint64_t>(
++              std::clamp(s_avg_interval_ns * 0.5, 8000000.0, 25000000.0));
++        }
++        const uint64_t now_ns = armTicksToNs(armGetSystemTick());
++        const uint64_t deadline_ns = t_gen_present_ns + half_interval_ns;
++        if (deadline_ns > now_ns) {
++          const uint64_t wait_ns = std::min<uint64_t>(deadline_ns - now_ns, 25000000ULL);
++          svcSleepThread(static_cast<int64_t>(wait_ns));
++        }
++      }
++#endif
++      break;
+     case VK_SUBOPTIMAL_KHR:
+       return PaintResult::kPresentedSuboptimal;
+     case VK_ERROR_DEVICE_LOST:
+@@ -1605,6 +1893,8 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       // An acquired image stays acquired, so request a new swapchain, not kNotPresented.
+       return PaintResult::kNotPresentedConnectionOutdated;
+   }
++  }  // end lsfg_pass loop
++  return final_result;
+ }
+ 
+ bool VulkanPresenter::InitializeSurfaceIndependent() {
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.h b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+index b12a645..ca63595 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+@@ -27,6 +27,7 @@
+ #include "gpu/xenos/host/vulkan/vulkan_device.h"
+ #include "gpu/xenos/host/vulkan/vulkan_instance.h"
+ #include "gpu/xenos/host/vulkan/vulkan_submission_tracker.h"
++#include "gpu/xenos/host/vulkan/lsfg_nx2.h"
+ #include "gpu/xenos/host/vulkan/ui_sampler.h"
+ 
+ namespace rex {
+@@ -303,8 +304,9 @@ class VulkanPresenter final : public Presenter {
+     enum GuestOutputDescriptorSet : u8 {
+       kGuestOutputDescriptorSetGuestOutput0Sampled,
+ 
+-      kGuestOutputDescriptorSetCount =
++      kGuestOutputDescriptorSetLsfgGenerated =
+           kGuestOutputDescriptorSetGuestOutput0Sampled + kGuestOutputMailboxSize,
++      kGuestOutputDescriptorSetCount,
+     };
+ 
+     struct UISetupCommandBuffer {
+@@ -435,6 +437,7 @@ class VulkanPresenter final : public Presenter {
+ 
+   /** Touched only by painting, surface connect and disconnect, and presenter init and shutdown. */
+   PaintContext paint_context_;
++  std::unique_ptr<LsfgNx2> lsfg_nx2_;
+ };
+ 
+ }  // namespace vulkan
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index adb24c7..3937433 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -1,4 +1,6 @@
+ extern "C" void BootTrace(const char* fmt, ...);
++extern "C" int Switch2GetFpsCapEnabled(void);
++extern "C" int Switch2GetFpsCapMode(void);
+ extern "C" void Switch2NoteDepthOnlySkip(void);
+ extern "C" void Switch2NoteGpuBuckets(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+ extern "C" void Switch2NoteGpuBusyNs(uint64_t ns);
+@@ -3109,28 +3111,33 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   // GPU command thread; guest time is real delta time, so game speed is unchanged.
+   {
+     using PacerClock = std::chrono::steady_clock;
++    // BUILD_V45_FINAL: 0 = 30 FPS (33.0 ms), 1 = UNCAPPED.
+     constexpr std::chrono::nanoseconds kPacerInterval(33000000);
+     static PacerClock::time_point s_next_deadline{};
+     static bool s_pacer_started = false;
+     static bool s_pacer_logged = false;
+     if (!s_pacer_logged) {
+       s_pacer_logged = true;
+-      BootTrace("[boot] BUILD_V42 PACER: pacer=30 target=33.000ms");
+-    }
+-    const PacerClock::time_point now = PacerClock::now();
+-    if (!s_pacer_started) {
+-      s_pacer_started = true;
+-      s_next_deadline = now + kPacerInterval;
+-    } else if (now < s_next_deadline) {
+-      const auto remain = s_next_deadline - now;
+-      if (remain > std::chrono::microseconds(1500)) {
+-        std::this_thread::sleep_for(remain - std::chrono::microseconds(1000));
+-      }
+-      while (PacerClock::now() < s_next_deadline) {
+-      }
+-      s_next_deadline += kPacerInterval;
++      BootTrace("[boot] BUILD_V45_FINAL PACER: live toggle 30/UNCAPPED (default 30 FPS = 33.000ms)");
++    }
++    if (!Switch2GetFpsCapEnabled()) {
++      s_pacer_started = false;
+     } else {
+-      s_next_deadline = now + kPacerInterval;
++      const PacerClock::time_point now = PacerClock::now();
++      if (!s_pacer_started) {
++        s_pacer_started = true;
++        s_next_deadline = now + kPacerInterval;
++      } else if (now < s_next_deadline) {
++        const auto remain = s_next_deadline - now;
++        if (remain > std::chrono::microseconds(1500)) {
++          std::this_thread::sleep_for(remain - std::chrono::microseconds(1000));
++        }
++        while (PacerClock::now() < s_next_deadline) {
++        }
++        s_next_deadline += kPacerInterval;
++      } else {
++        s_next_deadline = now + kPacerInterval;
++      }
+     }
+   }
+ #endif
+diff --git a/src/hid/switch2/switch2_input_driver.cpp b/src/hid/switch2/switch2_input_driver.cpp
+index 703fb56..a68ef20 100644
+--- a/src/hid/switch2/switch2_input_driver.cpp
++++ b/src/hid/switch2/switch2_input_driver.cpp
+@@ -14,6 +14,9 @@
+ extern "C" void Switch2DumpBlackbox(const char* reason);
+ extern "C" void BootTrace(const char* fmt, ...);
+ extern "C" int Switch2ToggleFpsHud(void);
++extern "C" int Switch2MenuIsOpen(void);
++extern "C" int Switch2MenuToggle(void);
++extern "C" void Switch2MenuHandleInput(uint32_t pressed_mask);
+ 
+ namespace rex::hid::switch2 {
+ 
+@@ -68,6 +71,36 @@ class Switch2InputDriver final : public IInputDriver {
+       }
+       s_fps_combo_prev = fps_combo_now;
+     }
++    // BUILD_V43_LSFG: L + R + Down (rising edge) toggles the Project Spider Overlay Menu.
++    bool menu_combo_triggered = false;
++    {
++      constexpr u64 kMenuCombo = HidNpadButton_L | HidNpadButton_R | HidNpadButton_Down;
++      static bool s_menu_combo_prev = false;
++      const bool menu_combo_now = (k & kMenuCombo) == kMenuCombo;
++      if (menu_combo_now && !s_menu_combo_prev) {
++        const int open = Switch2MenuToggle();
++        BootTrace("[boot] BUILD_V43_LSFG [Switch2] Overlay Menu: %s (L + R + Down)", open ? "OPEN" : "CLOSED");
++        menu_combo_triggered = true;
++      }
++      s_menu_combo_prev = menu_combo_now;
++    }
++    const bool menu_open = Switch2MenuIsOpen() != 0;
++    {
++      static u64 s_prev_raw_k = 0;
++      const u64 rising = k & ~s_prev_raw_k;
++      s_prev_raw_k = k;
++      if (menu_open && !menu_combo_triggered && !(k & (HidNpadButton_L | HidNpadButton_R))) {
++        uint32_t mask = 0;
++        if (rising & HidNpadButton_Up) mask |= 0x01u;
++        if (rising & HidNpadButton_Down) mask |= 0x02u;
++        if (rising & HidNpadButton_Left) mask |= 0x04u;
++        if (rising & HidNpadButton_Right) mask |= 0x08u;
++        if (rising & (HidNpadButton_A | HidNpadButton_B)) mask |= 0x10u;
++        if (mask) {
++          Switch2MenuHandleInput(mask);
++        }
++      }
++    }
+     const HidAnalogStickState ls = padGetStickPos(&pad_, 0);
+     const HidAnalogStickState rs = padGetStickPos(&pad_, 1);
+ 
+@@ -88,6 +121,10 @@ class Switch2InputDriver final : public IInputDriver {
+     if (k & HidNpadButton_A) buttons |= 0x2000;  // Xbox B
+     if (k & HidNpadButton_Y) buttons |= 0x4000;  // Xbox X
+     if (k & HidNpadButton_X) buttons |= 0x8000;  // Xbox Y
++    // While Overlay Menu is open, eat D-pad + A/B so navigating menu doesn't move Spider-Man or click game UI.
++    if (menu_open) {
++      buttons &= static_cast<u16>(~(0x000Fu | 0x3000u));
++    }
+     st.buttons = buttons;
+     st.left_trigger = (k & HidNpadButton_ZL) ? 255 : 0;
+     st.right_trigger = (k & HidNpadButton_ZR) ? 255 : 0;
