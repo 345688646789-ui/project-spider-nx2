@@ -17,6 +17,7 @@ git submodule update --init --recursive
 git apply --check "$ROOT/patches/0001-rexglue-sdk-v0.13.1-switch2.patch"
 git apply "$ROOT/patches/0001-rexglue-sdk-v0.13.1-switch2.patch"
 git apply "$ROOT/patches/0005-rexglue-sdk-lsfg-v45-final.patch"
+git apply "$ROOT/patches/0006-rexglue-sdk-fsr1-v46.patch"
 git -C thirdparty/FFmpeg apply "$ROOT/patches/0002-ffmpeg-submodule-switch2.patch"
 git -C thirdparty/spdlog apply "$ROOT/patches/0003-spdlog-submodule-switch2.patch"
 git apply "$ROOT/patches/0004-renderdoc-header-switch2.patch"

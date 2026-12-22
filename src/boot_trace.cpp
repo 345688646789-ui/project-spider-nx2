@@ -26,6 +26,8 @@ std::atomic<int> g_menu_cursor{0};
 std::atomic<int> g_fg_enabled{0};      // 0 = OFF, 1 = 2X
 std::atomic<int> g_fg_perf_mode{1};    // 1 = PERF, 0 = NORMAL
 std::atomic<int> g_fg_flow_idx{1};     // 0 = 25%, 1 = 50%, 2 = 75%
+std::atomic<int> g_fsr_enabled{0};     // 0 = OFF, 1 = ON (AMD FSR 1.0 EASU+RCAS)
+std::atomic<int> g_fsr_sharp_idx{1};   // 0 = LOW, 1 = MED, 2 = HIGH
 std::atomic<int> g_fps_cap_mode{0};    // 0 = 30 FPS, 1 = UNCAPPED
 std::atomic<int> g_fg_status{0};       // 0=OK/IDLE, 1=LOADING, 2=NO DLL, 3=NO VK FEAT, 4=INIT ERR
 std::atomic<uint32_t> g_fg_last_us{0}; // last LSFG compute time in microseconds
@@ -61,6 +63,12 @@ extern "C" int Switch2GetFgPerfMode(void) {
 extern "C" int Switch2GetFgFlowScaleIdx(void) {
   return g_fg_flow_idx.load(std::memory_order_relaxed);
 }
+extern "C" int Switch2GetFsrEnabled(void) {
+  return g_fsr_enabled.load(std::memory_order_relaxed);
+}
+extern "C" int Switch2GetFsrSharpnessIdx(void) {
+  return g_fsr_sharp_idx.load(std::memory_order_relaxed);
+}
 extern "C" int Switch2GetFpsCapMode(void) {
   return g_fps_cap_mode.load(std::memory_order_relaxed);
 }
@@ -87,7 +95,7 @@ extern "C" int Switch2GetFgActive(void) {
 // dir: bit0=UP, bit1=DOWN, bit2=LEFT, bit3=RIGHT, bit4=CONFIRM(A/B)
 extern "C" void Switch2MenuHandleInput(uint32_t pressed_mask) {
   if (!g_menu_open.load(std::memory_order_relaxed)) return;
-  constexpr int kNumItems = 5;
+  constexpr int kNumItems = 7;
   int cur = g_menu_cursor.load(std::memory_order_relaxed);
   if (pressed_mask & 0x01u) {
     cur = (cur + kNumItems - 1) % kNumItems;
@@ -122,13 +130,27 @@ extern "C" void Switch2MenuHandleInput(uint32_t pressed_mask) {
         break;
       }
       case 3: {
+        const int v = g_fsr_enabled.load(std::memory_order_relaxed) ? 0 : 1;
+        g_fsr_enabled.store(v, std::memory_order_relaxed);
+        BootTrace("[FSR1] Menu: FSR 1.0 -> %s", v ? "ON" : "OFF");
+        break;
+      }
+      case 4: {
+        int idx = g_fsr_sharp_idx.load(std::memory_order_relaxed);
+        idx = (idx + delta + 3) % 3;
+        g_fsr_sharp_idx.store(idx, std::memory_order_relaxed);
+        static const char* kSharp[3] = {"LOW", "MED", "HIGH"};
+        BootTrace("[FSR1] Menu: FSR SHARP -> %s", kSharp[idx]);
+        break;
+      }
+      case 5: {
         const int v = g_fps_cap_mode.load(std::memory_order_relaxed) ? 0 : 1;
         g_fps_cap_mode.store(v, std::memory_order_relaxed);
         static const char* kCap[2] = {"30 FPS", "UNCAPPED"};
         BootTrace("[LSFG] Menu: FPS CAP -> %s", kCap[v]);
         break;
       }
-      case 4: {
+      case 6: {
         const int v = Switch2ToggleFpsHud();
         BootTrace("[LSFG] Menu: FPS HUD -> %s", v ? "ON" : "OFF");
         break;
@@ -776,7 +798,7 @@ extern "C" void Switch2InitClocks(void) {
 
 extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, uint64_t resolves,
                                        uint64_t reval_pages, uint64_t uploads, uint64_t pipes_ok,
-                                       uint64_t pipes_fail) {
+                                       uint64_t pipes_fail, uint64_t vtx_unpoison) {
   static uint64_t s_win_start_ms = 0;
   static uint64_t s_prev_frame_us = 0;
   static uint32_t s_frame_us[512];
@@ -913,8 +935,8 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
   const uint32_t r2tm4 = g_prof_r2t_miss[4].exchange(0, std::memory_order_relaxed);
   const uint32_t bar_orig = g_prof_bar_orig.exchange(0, std::memory_order_relaxed);
   const uint32_t bar_emit = g_prof_bar_emit.exchange(0, std::memory_order_relaxed);
-  BootTrace("[boot] BUILD_V45_FINAL PERF: fps=%.1f avg=%.1fms p95=%.1fms fg=%d/%.1fms cap=%d fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
-            fps, avg_ms, p95_ms, g_fg_active.load(std::memory_order_relaxed), static_cast<double>(g_fg_last_us.load(std::memory_order_relaxed)) * 0.001, g_fps_cap_mode.load(std::memory_order_relaxed),
+  BootTrace("[boot] BUILD_V46 PERF: fps=%.1f avg=%.1fms p95=%.1fms fg=%d/%.1fms fsr=%d cap=%d fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu vtx_unpoison=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
+            fps, avg_ms, p95_ms, g_fg_active.load(std::memory_order_relaxed), static_cast<double>(g_fg_last_us.load(std::memory_order_relaxed)) * 0.001, g_fsr_enabled.load(std::memory_order_relaxed), g_fps_cap_mode.load(std::memory_order_relaxed),
             static_cast<double>(t_fwait) * to_ms_per_frame,
             static_cast<double>(t_rwait) * to_ms_per_frame,
             static_cast<double>(t_draw) * to_ms_per_frame,
@@ -926,6 +948,7 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
             static_cast<unsigned long long>(resolves - s_prev_resolves),
             static_cast<unsigned long long>(reval_pages - s_prev_reval),
             static_cast<unsigned long long>(uploads - s_prev_uploads),
+            static_cast<unsigned long long>(vtx_unpoison),
             static_cast<unsigned long long>(pipes_ok),
             static_cast<unsigned long long>(pipes_ok - s_prev_pipes),
             static_cast<unsigned long long>(pipes_fail),

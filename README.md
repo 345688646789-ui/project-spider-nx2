@@ -7,13 +7,26 @@
 recompiled to ARM64 C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk), and graphics go through
 the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
-> **Status: WIP / experimental.** Current source version: **v1.1** (`BUILD_V45_FINAL`), built on the
-> `BUILD_V41` `960x540` performance base, with optional LSFG 3.1 frame generation and an in-game menu. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
+> **Status: WIP / experimental.** Current source version: **v1.2.0** (`BUILD_V46`), built on the
+> `BUILD_V41` `960x540` performance base, with optional AMD FSR 1.0 upscaling, LSFG 3.1 frame generation and an in-game menu. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
 >
 > **Bring your own Xbox 360 dump.** This repository contains no game files, no binaries and no
 > recompiled game code. See the legal notice below.
 
 ---
+
+## v1.2.0 (`BUILD_V46`) — what's new
+
+- **Optional AMD FSR 1.0 upscaling (EASU + RCAS)** on the Switch 2 GPU (Vulkan compute, `FP16` path with
+  `FP32` fallback) with a sharpness setting. **OFF by default.** GLSL sources are in
+  `patches/0006-rexglue-sdk-fsr1-v46.patch`.
+- **Optional LSFG 3.1 2x Frame Generation** (needs your own `Lossless.dll`, see v1.1): `~55–60 FPS` output on our test console.
+- **Overlay menu `L + R + Down`** now also has `FSR 1.0` (`OFF` / `ON`) and `FSR SHARP` (`LOW` / `MED` / `HIGH`).
+- Fix: Noir mode `SharedMemory` vertex unpoison.
+- New patch `0006-rexglue-sdk-fsr1-v46.patch` (applied after `0005` by `scripts/apply_patches.sh`).
+- **You must use your own legally obtained Xbox 360 game files.** No game files, binaries or recompiled game code are in this repository.
+
+**Port made by CATLANTERN with Grok Bot.**
 
 ## v1.1 (`BUILD_V45_FINAL`) — what's new
 

@@ -67,8 +67,8 @@ class SpidermansdSwitch2App : public rex::app::TitleApp {
 }  // namespace
 
 int main(int argc, char** argv) {
-  BootTrace("[boot] BUILD_V45_FINAL main(): entered (argc=%d)", argc);
-  BootTrace("[boot] BUILD_V45_FINAL EXP: FINAL: FPS CAP 30/UNCAPPED + async LSFG + half-frame pacing; Port made by CATLANTERN with Grok Bot; Frame Gen OFF by default; L+R+Down = Overlay Menu; L+R+Plus = FPS HUD; L+R+Minus = Blackbox");
+  BootTrace("[boot] BUILD_V46 main(): entered (argc=%d)", argc);
+  BootTrace("[boot] BUILD_V46 EXP: v1.2: Noir SharedMemory vtx_unpoison + AMD FSR 1.0 (EASU+RCAS) + async LSFG 3.1 + FPS CAP 30/UNCAPPED; Port made by CATLANTERN with Grok Bot; Frame Gen & FSR OFF by default; L+R+Down = Overlay Menu; L+R+Plus = FPS HUD; L+R+Minus = Blackbox");
   BootTrace("[boot] BUILD_V42 EXP DOWNSCALE: video mode reported to title = 960x540 (16:9, widescreen=1, hi_def=1), was 1280x720 -> title picks 1120x632");
   Switch2InitClocks();
   // BUILD_V11: disable NAK uniform-GPR promotion before any Vulkan device exists
