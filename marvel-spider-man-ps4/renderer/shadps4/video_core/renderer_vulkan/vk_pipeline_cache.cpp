@@ -1,0 +1,1955 @@
+#include "video_core/renderer_vulkan/bbport_view_guard.h"
+#include "bbport_fault_recover.h"
+#include "bbport_threads.h"
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <pthread.h>
+#include <ranges>
+#include <string>
+#include <thread>
+#include <unordered_set>
+
+#include "common/hash.h"
+#include "common/io_file.h"
+#include "common/path_util.h"
+#include "core/debug_state.h"
+#include "core/emulator_settings.h"
+#include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/info.h"
+#include "shader_recompiler/recompiler.h"
+#include "shader_recompiler/runtime_info.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/cache_storage.h"
+#include "video_core/renderer_vulkan/vk_backend_device.h"
+#include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include "video_core/renderer_vulkan/motion_history.h"
+#include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/buffer_cache/buffer.h"
+#include "video_core/buffer_cache/buffer_cache.h"
+#include "bbport_guest_memory.h"
+#include "game_profile.h"
+#include "bbport_toggles.h"
+
+namespace Vulkan {
+
+namespace {
+// bbport BB_FIXED_QUAD_PROBE (diagnostics). Read once: getenv takes the process's environment lock,
+// and the draw-preparation workers asked for it on every draw (4% of their time, partly waiting
+// for each other on that lock).
+bool FixedQuadProbe() {
+    static const bool enabled = std::getenv("BB_FIXED_QUAD_PROBE") != nullptr;
+    return enabled;
+}
+bool FixedQuadTrianglesEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_FIXED_QUAD_TRIANGLES");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+// bbport: draws with a geometry shader stage are skipped where the GPU has none.
+// Logged once and then every 10000: a warning per draw (hundreds a frame) went through the log
+// pipe into the launcher and cost frames by itself.
+void NoteSkippedGeometryDraw() {
+    static std::atomic<u64> skipped{0};
+    const u64 n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || n % 10000 == 0) {
+        LOG_WARNING(Render_Vulkan, "Geometry shader stage unsupported: draw skipped ({} so far)", n);
+    }
+}
+} // namespace
+
+using Shader::HwStage;
+using Shader::Output;
+using Shader::SwStage;
+
+
+static u32 MapOutputs(std::span<Shader::OutputMap, 3> outputs, const AmdGpu::VsOutputControl& ctl) {
+    u32 num_outputs = 0;
+
+    if (ctl.vs_out_misc_enable) {
+        auto& misc_vec = outputs[num_outputs++];
+        misc_vec[0] = ctl.use_vtx_point_size ? Output::PointSize : Output::None;
+        misc_vec[1] = ctl.use_vtx_edge_flag
+                          ? Output::EdgeFlag
+                          : (ctl.use_vtx_gs_cut_flag ? Output::GsCutFlag : Output::None);
+        misc_vec[2] =
+            ctl.use_vtx_kill_flag
+                ? Output::KillFlag
+                : (ctl.use_vtx_render_target_idx ? Output::RenderTargetIndex : Output::None);
+        misc_vec[3] = ctl.use_vtx_viewport_idx ? Output::ViewportIndex : Output::None;
+    }
+
+    if (ctl.vs_out_ccdist0_enable) {
+        auto& ccdist0 = outputs[num_outputs++];
+        ccdist0[0] = ctl.IsClipDistEnabled(0)
+                         ? Output::ClipDist0
+                         : (ctl.IsCullDistEnabled(0) ? Output::CullDist0 : Output::None);
+        ccdist0[1] = ctl.IsClipDistEnabled(1)
+                         ? Output::ClipDist1
+                         : (ctl.IsCullDistEnabled(1) ? Output::CullDist1 : Output::None);
+        ccdist0[2] = ctl.IsClipDistEnabled(2)
+                         ? Output::ClipDist2
+                         : (ctl.IsCullDistEnabled(2) ? Output::CullDist2 : Output::None);
+        ccdist0[3] = ctl.IsClipDistEnabled(3)
+                         ? Output::ClipDist3
+                         : (ctl.IsCullDistEnabled(3) ? Output::CullDist3 : Output::None);
+    }
+
+    if (ctl.vs_out_ccdist1_enable) {
+        auto& ccdist1 = outputs[num_outputs++];
+        ccdist1[0] = ctl.IsClipDistEnabled(4)
+                         ? Output::ClipDist4
+                         : (ctl.IsCullDistEnabled(4) ? Output::CullDist4 : Output::None);
+        ccdist1[1] = ctl.IsClipDistEnabled(5)
+                         ? Output::ClipDist5
+                         : (ctl.IsCullDistEnabled(5) ? Output::CullDist5 : Output::None);
+        ccdist1[2] = ctl.IsClipDistEnabled(6)
+                         ? Output::ClipDist6
+                         : (ctl.IsCullDistEnabled(6) ? Output::CullDist6 : Output::None);
+        ccdist1[3] = ctl.IsClipDistEnabled(7)
+                         ? Output::ClipDist7
+                         : (ctl.IsCullDistEnabled(7) ? Output::CullDist7 : Output::None);
+    }
+
+    return num_outputs;
+}
+
+const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& sel, HwStage stage,
+                                                             SwStage l_stage) {
+    auto& info = sel.runtime_infos[u32(l_stage)];
+    const auto& regs = (*sel.regs);
+    const auto BuildCommon = [&](const auto& program) {
+        info.props.fp_denorm_mode32 = program.settings.fp_denorm_mode32;
+        info.props.fp_denorm_mode16_64 = program.settings.fp_denorm_mode64;
+        info.props.fp_round_mode32 = program.settings.fp_round_mode32;
+        info.props.fp_round_mode16_64 = program.settings.fp_round_mode64;
+        info.props.num_allocated_vgprs = program.NumVgprs();
+        info.props.num_user_data = program.settings.num_user_regs;
+        info.props.num_input_vgprs = program.settings.vgpr_comp_cnt;
+        info.props.dx10_clamp = program.settings.dx10_clamp;
+    };
+    info.Initialize(stage, l_stage);
+    // bbport-switch: NVIDIA hardware clips some vertices AMD keeps (Bloodborne's water,
+    // shadPS4 #3589), so clip distances are emulated: written as a varying by whatever runs on
+    // the hardware VS stage (a vertex or a tessellation domain shader) and discarded by in the
+    // fragment shader. Both sides take this one rule. A geometry shader's outputs keep the
+    // hardware's clipping.
+    const auto emulates_clip_distances = [&] {
+        return profile.needs_clip_distance_emulation &&
+               !regs.stage_enable.IsStageEnabled(static_cast<u32>(HwStage::Geometry)) &&
+               (regs.vs_output_control.clip_distance_enable != 0 ||
+                regs.clipper_control.user_clip_plane_enable != 0);
+    };
+    switch (stage) {
+    case HwStage::Local: {
+        BuildCommon(regs.ls_program);
+        Shader::TessellationDataConstantBuffer tess_constants{};
+        const auto* hull_info = sel.infos[u32(SwStage::TessellationControl)];
+        hull_info->ReadTessConstantBuffer(tess_constants);
+        info.hw.ls.ls_stride = tess_constants.ls_stride;
+        break;
+    }
+    case HwStage::Hull:
+        BuildCommon(regs.hs_program);
+        break;
+    case HwStage::Export:
+        BuildCommon(regs.es_program);
+        info.hw.es.vertex_data_size = regs.vgt_esgs_ring_itemsize;
+        break;
+    case HwStage::Geometry: {
+        BuildCommon(regs.gs_program);
+        info.hw.gs.num_outputs = MapOutputs(info.hw.gs.outputs, regs.vs_output_control);
+        info.hw.gs.output_vertices = regs.vgt_gs_max_vert_out;
+        info.hw.gs.num_invocations =
+            regs.vgt_gs_instance_cnt.IsEnabled() ? regs.vgt_gs_instance_cnt.count : 1;
+        if (regs.stage_enable.raw == AmdGpu::ShaderStageEnable::LsHsEsGs) {
+            info.hw.gs.in_primitive = [&]() {
+                switch (regs.tess_config.topology) {
+                case AmdGpu::TessellationTopology::Point:
+                    return AmdGpu::PrimitiveType::PointList;
+                case AmdGpu::TessellationTopology::Line:
+                    return AmdGpu::PrimitiveType::LineList;
+                case AmdGpu::TessellationTopology::TriangleCw:
+                case AmdGpu::TessellationTopology::TriangleCcw:
+                    return AmdGpu::PrimitiveType::TriangleList;
+                default:
+                    UNREACHABLE();
+                }
+            }();
+        } else {
+            info.hw.gs.in_primitive = regs.primitive_type;
+        }
+        for (u32 stream_id = 0; stream_id < Shader::GsMaxOutputStreams; ++stream_id) {
+            info.hw.gs.out_primitive[stream_id] =
+                regs.vgt_gs_out_prim_type.GetPrimitiveType(stream_id);
+        }
+        info.hw.gs.in_vertex_data_size = regs.vgt_esgs_ring_itemsize;
+        info.hw.gs.out_vertex_data_size = regs.vgt_gs_vert_itemsize[0];
+        info.hw.gs.mode = regs.vgt_gs_mode.mode;
+        const auto params_vc = AmdGpu::GetParams(regs.vs_program);
+        info.hw.gs.vs_copy = params_vc.code;
+        info.hw.gs.vs_copy_hash = params_vc.hash;
+        DumpShader(info.hw.gs.vs_copy, info.hw.gs.vs_copy_hash, Shader::HwStage::Vertex, 0,
+                   "copy.bin");
+        break;
+    }
+    case HwStage::Vertex: {
+        BuildCommon(regs.vs_program);
+        info.hw.vs.user_clip_plane_mask = regs.clipper_control.user_clip_plane_enable;
+        info.hw.vs.clip_distance_emulation = emulates_clip_distances();
+        info.hw.vs.num_outputs = MapOutputs(info.hw.vs.outputs, regs.vs_output_control);
+        info.hw.vs.emulate_depth_negative_one_to_one =
+            !device.GetCapabilities().depth_clip_control &&
+            regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW;
+        info.hw.vs.clip_disable = regs.IsClipDisabled();
+        info.hw.vs.motion_vectors = sel.motion;
+        break;
+    }
+    case HwStage::Fragment: {
+        BuildCommon(regs.ps_program);
+        info.hw.fs.en_flags = regs.ps_input_ena;
+        info.hw.fs.addr_flags = regs.ps_input_addr;
+        info.hw.fs.num_inputs = regs.num_interp;
+        info.hw.fs.front_face_all_bits = regs.barycentric_control.front_face_all_bits;
+        info.hw.fs.num_samples =
+            regs.ps_input_addr.sample_coverage_ena && regs.ps_input_ena.sample_coverage_ena
+                ? regs.aa_config.NumSamples()
+                : 1;
+        info.hw.fs.z_export_format = regs.z_export_format;
+        info.hw.fs.motion_vectors = sel.motion;
+        u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
+                                       regs.depth_shader_control.stencil_test_val_export_enable;
+        info.hw.fs.mrtz_mask = regs.depth_shader_control.z_export_enable |
+                               (stencil_ref_export_enable << 1) |
+                               (regs.depth_shader_control.mask_export_enable << 2) |
+                               (regs.depth_shader_control.coverage_to_mask_enable << 3);
+        const auto& cb0_blend = regs.blend_control[0];
+        if (cb0_blend.enable) {
+            info.hw.fs.dual_source_blending =
+                LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_dst_factor) ||
+                LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.color_src_factor);
+            if (cb0_blend.separate_alpha_blend) {
+                info.hw.fs.dual_source_blending |=
+                    LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_dst_factor) ||
+                    LiverpoolToVK::IsDualSourceBlendFactor(cb0_blend.alpha_src_factor);
+            }
+        } else {
+            info.hw.fs.dual_source_blending = false;
+        }
+        const auto& ps_inputs = regs.ps_inputs;
+        for (u32 i = 0; i < regs.num_interp; i++) {
+            info.hw.fs.inputs[i] = {
+                .param_index = u8(ps_inputs[i].input_offset),
+                .is_default = bool(ps_inputs[i].use_default),
+                .is_flat = bool(ps_inputs[i].flat_shade),
+                .default_value = u8(ps_inputs[i].default_value),
+            };
+        }
+        for (u32 i = 0; i < Shader::MaxColorBuffers; i++) {
+            info.hw.fs.color_buffers[i] = sel.graphics_key.color_buffers[i];
+            if (profile.free_colour && !info.hw.fs.dual_source_blending) {
+                // One shader for every target: the export format is the shader's own (its
+                // header gives the same value), only the number type shapes the output, and the
+                // channel order comes with the draw (PushData::mrt_order).
+                auto& color_buffer = info.hw.fs.color_buffers[i];
+                const auto number_class = AmdGpu::GetNumberClass(color_buffer.num_format);
+                color_buffer.export_format = regs.color_export_format.GetFormat(i);
+                color_buffer.data_format = AmdGpu::DataFormat::FormatInvalid;
+                color_buffer.num_format = number_class == AmdGpu::NumberClass::Uint
+                                              ? AmdGpu::NumberFormat::Uint
+                                          : number_class == AmdGpu::NumberClass::Sint
+                                              ? AmdGpu::NumberFormat::Sint
+                                              : AmdGpu::NumberFormat::Float;
+                color_buffer.swizzle = AmdGpu::IdentityMapping;
+            }
+        }
+        // Lowered user clip planes ride the same emulation path as guest-exported distances;
+        // the hardware VS stage's flag is the same rule (emulates_clip_distances above).
+        info.hw.fs.clip_distance_emulation = emulates_clip_distances();
+        break;
+    }
+    case HwStage::Compute: {
+        const auto& cs_pgm = liverpool->GetCsRegs();
+        info.props.num_user_data = cs_pgm.settings.num_user_regs;
+        info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
+        info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
+        info.props.fp_denorm_mode16_64 = cs_pgm.settings.fp_denorm_mode64;
+        info.props.fp_round_mode32 = cs_pgm.settings.fp_round_mode32;
+        info.props.fp_round_mode16_64 = cs_pgm.settings.fp_round_mode64;
+        info.props.dx10_clamp = cs_pgm.settings.dx10_clamp;
+        info.hw.cs.workgroup_size = {cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full,
+                                     cs_pgm.num_thread_z.full};
+        info.hw.cs.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
+                                  cs_pgm.IsTgidEnabled(2)};
+        info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
+        break;
+    }
+    default:
+        break;
+    }
+    switch (l_stage) {
+    case SwStage::Vertex:
+        // Only a shader that reads the instance index sees these: the rest stay one shader.
+        info.sw.vs.step_rate_0 = info.props.num_input_vgprs > 0 ? regs.vgt_instance_step_rate_0 : 0;
+        info.sw.vs.step_rate_1 = info.props.num_input_vgprs > 1 ? regs.vgt_instance_step_rate_1 : 0;
+        info.sw.vs.vertex_sgpr_offset = sel.draw_indirect_params.vertex_sgpr_offset;
+        info.sw.vs.instance_sgpr_offset = sel.draw_indirect_params.instance_sgpr_offset;
+        // The key's type: a quad list drawn as triangles has an ordinary vertex stage.
+        // It changes only exports through the output map.
+        info.sw.vs.tess_emulated_primitive =
+            (stage != HwStage::Vertex || info.hw.vs.num_outputs != 0) &&
+            (sel.graphics_key.prim_type == AmdGpu::PrimitiveType::RectList ||
+             sel.graphics_key.prim_type == AmdGpu::PrimitiveType::QuadList);
+        break;
+    case SwStage::TessellationControl: {
+        info.sw.tcs.num_input_control_points = regs.ls_hs_config.hs_input_control_points;
+        info.sw.tcs.num_threads = regs.ls_hs_config.hs_output_control_points;
+        info.sw.tcs.tess_type = regs.tess_config.type;
+        info.sw.tcs.offchip_lds_enable = regs.hs_program.settings.oc_lds_en;
+        break;
+    }
+    case SwStage::TessellationEval: {
+        info.sw.tes.tess_type = regs.tess_config.type;
+        info.sw.tes.tess_topology = regs.tess_config.topology;
+        info.sw.tes.tess_partitioning = regs.tess_config.partitioning;
+        break;
+    }
+    default:
+        break;
+    }
+    return info;
+}
+
+/// bbport BB_ASYNC_PIPELINES: worker threads creating graphics pipelines (the driver's compile,
+/// vkCreateGraphicsPipelines, with its own VkPipelineCache synchronization). Jobs run in order.
+class PipelineCompiler {
+public:
+    explicit PipelineCompiler(u32 threads) {
+        for (u32 i = 0; i < threads; ++i) {
+            workers.emplace_back([this] { Run(); });
+        }
+    }
+    ~PipelineCompiler() {
+        {
+            std::scoped_lock lk{mutex};
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto& worker : workers) {
+            worker.join();
+        }
+    }
+    void Submit(std::function<void()> job) {
+        {
+            std::scoped_lock lk{mutex};
+            jobs.push_back(std::move(job));
+        }
+        cv.notify_one();
+    }
+
+private:
+    void Run() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock lk{mutex};
+                cv.wait(lk, [&] { return stop || !jobs.empty(); });
+                if (jobs.empty()) {
+                    return; // stopping, every job done
+                }
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            job();
+        }
+    }
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> jobs;
+    std::vector<std::thread> workers;
+    bool stop = false;
+};
+
+PipelineCache::PipelineCache(VideoCore::Backend::Device& device_, AmdGpu::Liverpool* liverpool_,
+                             u32 sparse_page_shift)
+    : device{device_}, liverpool{liverpool_} {
+    sel.regs = &liverpool->regs;
+    // What the device's shaders can do; the rest comes from the game and the memory model.
+    profile = device.ShaderProfile();
+    profile.sparse_page_shift = sparse_page_shift;
+    // bbport BB_LAYER_MEMORY: buffers over nearly all memory go through the page table.
+    profile.paged_buffers = VideoCore::BufferCache::LayerPagedActive();
+    // The game's buffer copy shader, from its profile (games/).
+    profile.buffer_copy_shader_hash = Game::BufferCopyShader();
+    WarmUp();
+}
+
+
+struct PipelineCache::PendingPipeline {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    GraphicsPipeline::SerializationSupport sdata{};
+    std::array<VideoCore::Backend::ShaderHandle, MaxShaderStages> modules{};
+};
+
+PipelineCache::~PipelineCache() = default;
+
+// bbport: shader/pipeline compile time on the GPU thread, reported by BB_FRAME_STATS.
+std::atomic<u64> g_bb_compile_ns;
+std::atomic<u32> g_bb_compiles;
+// bbport-switch: pipelines handed to the compile threads (BB_LATE_PIPELINES).
+std::atomic<u32> g_bb_late_compiles;
+namespace {
+struct CompileTimer {
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    ~CompileTimer() {
+        g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+        ++g_bb_compiles;
+    }
+};
+} // namespace
+
+bool PipelineCache::PrepareGraphicsPipeline(PipelineSelection& worker_sel) {
+    // Tessellation stages read constant buffers from memory at selection time: not prepared.
+    if (worker_sel.regs->stage_enable.hs_en) {
+        return false;
+    }
+    return RefreshGraphicsKey(worker_sel) && !worker_sel.worker->failed;
+}
+
+const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& prepared) {
+    if (prepared.state.load(std::memory_order_acquire) != PreparedDraw::Ready ||
+        prepared.reg_checksum != liverpool->gfx_reg_checksum) {
+        return nullptr;
+    }
+    // Same registers; the stage programs and their flattened user data (which also covers
+    // everything read from guest memory for the specialization) must match as well. This is
+    // the per-stage work GetProgram does on the regular path.
+    const auto& regs = liverpool->regs;
+    for (u32 i = 0; i < prepared.num_stages; ++i) {
+        const auto& stage = prepared.stages[i];
+        const auto* pgm = regs.ProgramForStage(static_cast<u32>(stage.hw_stage));
+        if (!pgm || !pgm->Address<u32*>()) {
+            return nullptr;
+        }
+        const auto params = AmdGpu::GetParams(*pgm);
+        if (params.hash != stage.hash) {
+            return nullptr;
+        }
+        auto& info = const_cast<Program*>(stage.program)->info;
+        info.pgm_base = params.Base();
+        info.user_data = params.user_data;
+        info.RefreshFlatBuf();
+        if (info.pgm_base != stage.pgm_base || info.flattened_ud_buf.size() != stage.flat_size ||
+            std::memcmp(info.flattened_ud_buf.data(), stage.flat,
+                        stage.flat_size * sizeof(u32)) != 0) {
+            return nullptr;
+        }
+    }
+    const auto it = graphics_pipelines.find(prepared.key);
+    // A pipeline the driver could not create is empty: no pipeline, the draw is skipped.
+    return it != graphics_pipelines.end() && it->second && it->second->Usable() ? it->second.get()
+                                                                                : nullptr;
+}
+
+namespace {
+/// bbport BB_ASYNC_PIPELINES: per render target (its address), how many frames in a row draws
+/// went to it. Only the GPU thread (pipeline selection) touches it.
+struct TargetStreak {
+    u32 last_frame = ~0u;
+    u32 frames = 0;
+};
+std::unordered_map<u64, TargetStreak> target_streaks;
+
+/// The draw's render target: its first color buffer written, else its depth buffer, else 0.
+u64 DrawTarget(const AmdGpu::Regs& regs) {
+    if (regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable) {
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            if (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) {
+                return regs.color_buffers[cb].Address();
+            }
+        }
+    }
+    return regs.depth_buffer.DepthValid() ? regs.depth_buffer.DepthAddress() : 0;
+}
+
+/// Counts the frames in a row a target is drawn to (once per frame and target).
+void NoteDrawTarget(const AmdGpu::Regs& regs) {
+    static u64 last_target = 0;
+    static u32 last_frame = ~0u;
+    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    const u64 target = DrawTarget(regs);
+    if (target == 0 || (target == last_target && frame == last_frame)) {
+        return;
+    }
+    last_target = target;
+    last_frame = frame;
+    auto& streak = target_streaks[target];
+    if (streak.last_frame != frame) {
+        streak.frames = streak.last_frame + 1 == frame ? streak.frames + 1 : 1;
+        streak.last_frame = frame;
+    }
+}
+} // namespace
+
+const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
+                                                           const PreparedDraw* prepared,
+                                                           bool indirect, bool allow_fixed_quad) {
+    used_prepared = nullptr;
+    sel.indirect = indirect;
+    sel.allow_fixed_quad = allow_fixed_quad;
+    NoteDrawTarget(liverpool->regs);
+    if (!late_unregistered.empty()) {
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        if (frame != late_check_frame) {
+            late_check_frame = frame;
+            RegisterLatePipelines();
+        }
+    }
+    // Prepared workers currently decline hull shaders. Keep this guard if they gain that support:
+    // their original tessellation pipeline must not hide an opted-in fixed-quad selection.
+    const bool try_prepared = !allow_fixed_quad || !FixedQuadTrianglesEnabled() || indirect ||
+        liverpool->regs.stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::LsHs;
+    if (prepared && try_prepared) {
+        if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
+            used_prepared = prepared;
+            return pipeline;
+        }
+    }
+    sel.draw_indirect_params = params;
+    if (!RefreshGraphicsKey(sel)) {
+        return nullptr;
+    }
+    if (const auto found = graphics_pipelines.find(sel.graphics_key); found != graphics_pipelines.end()) {
+        // One the driver could not create stays empty: its draws are skipped every time, not
+        // only the first (binding it crashed MoltenVK).
+        return found->second && found->second->Usable() ? found->second.get() : nullptr;
+    }
+    // bbport BB_ASYNC_PIPELINES: being compiled on a worker, or to be.
+    const bool skippable = AsyncSkippable(sel, indirect);
+    if (const auto pending = pending_graphics.find(sel.graphics_key); pending != pending_graphics.end()) {
+        const std::shared_ptr<PendingPipeline> job = pending->second;
+        {
+            std::unique_lock lk{job->mutex};
+            if (!job->done) {
+                if (skippable) {
+                    ++async_skipped;
+                    return nullptr; // drawn from the frame its pipeline is ready
+                }
+                // A pass that is not drawn every frame needs it now: the wait is compile time.
+                const auto start = std::chrono::steady_clock::now();
+                job->cv.wait(lk, [&] { return job->done; });
+                g_bb_compile_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - start)
+                                           .count());
+                ++async_waited;
+            }
+        }
+        pending_graphics.erase(sel.graphics_key);
+        return FinishPipeline(sel.graphics_key, *job);
+    }
+    if (skippable) {
+        StartCompiler();
+        auto job = std::make_shared<PendingPipeline>();
+        job->modules = sel.modules;
+        pending_graphics.emplace(sel.graphics_key, job);
+        ++async_started;
+        ++g_bb_compiles;
+        compiler->Submit([this, job, key = sel.graphics_key, infos = sel.infos,
+                          runtime_infos = sel.runtime_infos, fetch = sel.fetch_shader,
+                          modules = sel.modules]() mutable {
+            GraphicsPipeline::SerializationSupport sdata{};
+            auto pipeline = std::make_unique<GraphicsPipeline>(
+                device, profile, key, infos, runtime_infos, fetch,
+                modules, sdata, false);
+            std::scoped_lock lk{job->mutex};
+            job->pipeline = std::move(pipeline);
+            job->sdata = std::move(sdata);
+            job->done = true;
+            job->cv.notify_all();
+        });
+        sel.fetch_shader.reset();
+        return nullptr;
+    }
+    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
+    if (is_new) {
+        const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
+        const bool late_compile = LateCompile();
+        LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}{}", pipeline_hash,
+                 late_compile ? " on a compile thread" : "");
+        CompileTimer timer; // with a late compile, the GPU thread's part: the layout
+
+        GraphicsPipeline::SerializationSupport sdata{};
+        it.value() = std::make_unique<GraphicsPipeline>(
+            device, profile, sel.graphics_key, sel.infos,
+            sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false, late_compile);
+
+        if (late_compile) {
+            // Registered for the shader cache when it is done (RegisterLatePipelines).
+            GraphicsPipeline* const made = it.value().get();
+            late_unregistered.push_back({sel.graphics_key, pipeline_hash, made});
+            compiler->Submit([made] { made->CompileLate(); });
+            ++g_bb_late_compiles;
+        } else if (!sel.graphics_key.fixed_quad_outer && it.value() && it.value()->Handle()) {
+            // A driver can reject a pipeline even when its shaders compiled. Never persist its
+            // key: preloading that key would reject it again and discard the entire shader cache.
+            RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
+        }
+        ++num_new_pipelines;
+
+        if (EmulatorSettings.IsShaderCollect()) {
+            for (auto stage = 0; stage < MaxShaderStages; ++stage) {
+                if (sel.infos[stage]) {
+                    auto& m = sel.modules[stage];
+                    module_related_pipelines[m].emplace_back(sel.graphics_key);
+                }
+            }
+        }
+        sel.fetch_shader.reset();
+    }
+    // A pipeline the driver could not create is empty: no pipeline, the draw is skipped.
+    return it->second && it->second->Usable() ? it->second.get() : nullptr;
+}
+
+void PipelineCache::StartCompiler() {
+    if (compiler) {
+        return;
+    }
+    const char* env = std::getenv("BB_ASYNC_PIPELINE_THREADS");
+    // The threads the process may use (6 on the console), as draw preparation counts them:
+    // std::thread::hardware_concurrency() says fewer there.
+    const u32 hardware = std::max(BbThreads::Available(), 1u);
+    const u32 threads = std::max(env && *env ? u32(std::strtoul(env, nullptr, 10))
+                                             : std::clamp(hardware / 2, 1u, 3u),
+                                 1u);
+    compiler = std::make_unique<PipelineCompiler>(threads);
+    std::printf("GPU: new pipelines compile on %u threads (BB_LATE_PIPELINES=0 and "
+                "BB_ASYNC_PIPELINES=0: on the GPU thread, the game waits)\n",
+                threads);
+}
+
+bool PipelineCache::LateCompile() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_LATE_PIPELINES");
+        return !(env && env[0] == '0');
+    }();
+    // The vertex input must be the draw's (VK_EXT_vertex_input_dynamic_state): a pipeline with
+    // its own would read the vertex buffers' descriptors on the compile thread, maybe rewritten.
+    if (!enabled || !device.GetCapabilities().dynamic_vertex_input) {
+        return false;
+    }
+    StartCompiler();
+    return true;
+}
+
+void PipelineCache::RegisterLatePipelines() {
+    std::erase_if(late_unregistered, [this](const LateEntry& entry) {
+        GraphicsPipeline& pipeline = *entry.pipeline;
+        if (!pipeline.Late()->Done()) {
+            return false;
+        }
+        // A pipeline the driver rejected is never persisted (see GetGraphicsPipeline).
+        if (auto* sdata = pipeline.LateSerialization();
+            sdata && pipeline.Usable() && !entry.key.fixed_quad_outer) {
+            RegisterPipelineData(entry.key, entry.hash, *sdata);
+        }
+        pipeline.ReleaseLateBuild();
+        return true;
+    });
+}
+
+const GraphicsPipeline* PipelineCache::FinishPipeline(const GraphicsPipelineKey& key,
+                                                      PendingPipeline& job) {
+    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+    if (!key.fixed_quad_outer && job.pipeline && job.pipeline->Handle()) {
+        RegisterPipelineData(key, pipeline_hash, job.sdata);
+    }
+    ++num_new_pipelines;
+    if (EmulatorSettings.IsShaderCollect()) {
+        for (const auto module : job.modules) {
+            if (module) {
+                module_related_pipelines[module].emplace_back(key);
+            }
+        }
+    }
+    auto& slot = graphics_pipelines[key];
+    slot = std::move(job.pipeline);
+    return slot && slot->Usable() ? slot.get() : nullptr;
+}
+
+bool PipelineCache::AsyncSkippable(const PipelineSelection& selection, bool indirect) {
+    // Only a pass drawn every frame may go without a draw for a frame or two (its render target
+    // drawn to in each of the last frames, below). A one-time render compiles at once, as during
+    // loading screens (a frame of fewer than 300 draws before this one). The pipeline must not
+    // depend on the draw's vertex buffers (VK_EXT_vertex_input_dynamic_state). A size rule (the
+    // scene's, the output's) missed most passes: many set a 16384 scissor.
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_ASYNC_PIPELINES");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || !device.GetCapabilities().dynamic_vertex_input || !selection.regs) {
+        return false;
+    }
+    static u32 frame_seen = ~0u;
+    static u64 draws_at_start = 0, last_frame_draws = 0;
+    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    const u64 draws = BbStats::draws.load(std::memory_order_relaxed);
+    if (frame != frame_seen) {
+        last_frame_draws = draws - draws_at_start;
+        draws_at_start = draws;
+        frame_seen = frame;
+        static u32 printed = 0;
+        const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
+        if (async_started != 0 && second - printed >= 5) {
+            printed = second;
+            std::printf("GPU: %llu pipelines compiled in the background, %llu draws went without "
+                        "theirs meanwhile, %llu waited for one\n",
+                        (unsigned long long)async_started, (unsigned long long)async_skipped,
+                        (unsigned long long)async_waited);
+            async_started = async_skipped = async_waited = 0;
+        }
+    }
+    if (last_frame_draws < 300) {
+        return false;
+    }
+    // A full-screen pass (one triangle or quad: lighting, fog, post-processing) waits for its
+    // pipeline: going without one for a frame left whole frames grey. So does an indirect draw
+    // (its size unknown here). What may go without is geometry, which shows a frame later.
+    constexpr u32 FullScreenIndices = 12;
+    if (indirect || selection.regs->num_indices <= FullScreenIndices) {
+        return false;
+    }
+    // A pass drawn every frame: its render target drawn to in each of the last 8 frames (the
+    // scene, the output, shadow maps, half-size and depth-only passes alike). A one-time render
+    // (a face baked for a character, a texture made once) goes to a target new or used now and
+    // then: compiled at once, as before.
+    constexpr u32 PerFrameStreak = 8;
+    const u64 target = DrawTarget(*selection.regs);
+    const auto streak = target_streaks.find(target);
+    return target != 0 && streak != target_streaks.end() && streak->second.frames >= PerFrameStreak;
+}
+
+const ComputePipeline* PipelineCache::GetComputePipeline() {
+    if (!RefreshComputeKey()) {
+        return nullptr;
+    }
+    const auto [it, is_new] = compute_pipelines.try_emplace(compute_key);
+    if (is_new) {
+        const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
+        LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
+        CompileTimer timer;
+
+        ComputePipeline::SerializationSupport sdata{};
+        it.value() = std::make_unique<ComputePipeline>(
+            device, profile, compute_key, *sel.infos[0],
+            sel.modules[0], sdata, false);
+        RegisterPipelineData(compute_key, sdata);
+        ++num_new_pipelines;
+
+        if (EmulatorSettings.IsShaderCollect()) {
+            auto& m = sel.modules[0];
+            module_related_pipelines[m].emplace_back(compute_key);
+        }
+    }
+    return it->second.get();
+}
+
+bool QuadsAsTriangles() {
+    static const bool enabled = [] {
+        // Off by default: the game draws no quad lists where measured (its tessellated draws
+        // are rect lists, ~44 per frame in the clinic), so this path has not run there yet.
+        const char* env = std::getenv("BB_QUADS_AS_TRIANGLES");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+bool RectsAsTriangles() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_RECTS_AS_TRIANGLES");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+/// bbport: the vertex stage of a rect list can be drawn as triangles with corners the CPU adds:
+/// a passthrough (Info::rect_position_attr) of 32-bit float attributes, position per vertex.
+static bool RectPassthrough(const PipelineSelection& sel) {
+    using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+    if (sel.regs->stage_enable.raw != AmdGpu::ShaderStageEnable::VgtStages::Vs) {
+        return false;
+    }
+    const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+    if (!vs || vs->rect_position_attr < 0 || !sel.fetch_shader) {
+        return false;
+    }
+    bool position = false;
+    for (const auto& attrib : sel.fetch_shader->attributes) {
+        const bool is_position = attrib.semantic == u32(vs->rect_position_attr);
+        if (attrib.GetStepRate() != InstanceIdType::None) {
+            if (is_position) {
+                return false;
+            }
+            continue;
+        }
+        const auto buffer = attrib.GetSharp(*vs);
+        const u32 components = RectAttributeComponents(
+            LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt()));
+        if (components == 0) {
+            return false;
+        }
+        if (is_position) {
+            position = vs->rect_position_comp[0] < components &&
+                       vs->rect_position_comp[1] < components;
+        }
+    }
+    return position;
+}
+
+u32 RectAttributeComponents(VideoCore::Backend::Format format) {
+    using VideoCore::Backend::Format;
+    switch (format) {
+    case Format::R32Sfloat:
+        return 1;
+    case Format::R32G32Sfloat:
+        return 2;
+    case Format::R32G32B32Sfloat:
+        return 3;
+    case Format::R32G32B32A32Sfloat:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+u32 FixedQuadCpuComponents(AmdGpu::DataFormat data, AmdGpu::NumberFormat number) {
+    if (data == AmdGpu::DataFormat::Format8_8_8_8 && number == AmdGpu::NumberFormat::Unorm)
+        return 4;
+    if (number != AmdGpu::NumberFormat::Float) return 0;
+    switch (data) {
+    case AmdGpu::DataFormat::Format32: return 1;
+    case AmdGpu::DataFormat::Format32_32: return 2;
+    case AmdGpu::DataFormat::Format32_32_32: return 3;
+    case AmdGpu::DataFormat::Format32_32_32_32: return 4;
+    default: return 0;
+    }
+}
+
+bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+    std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
+    const auto& regs = (*sel.regs);
+    auto& key = sel.graphics_key;
+
+    const bool db_enabled = regs.depth_buffer.DepthValid() || regs.depth_buffer.StencilValid();
+
+    key.z_format = regs.depth_buffer.DepthValid() ? regs.depth_buffer.z_info.format
+                                                  : AmdGpu::DepthBuffer::ZFormat::Invalid;
+    key.stencil_format = regs.depth_buffer.StencilValid()
+                             ? regs.depth_buffer.stencil_info.format
+                             : AmdGpu::DepthBuffer::StencilFormat::Invalid;
+    key.depth_clamp_enable = !regs.depth_render_override.disable_viewport_clamp;
+    key.depth_clip_enable = regs.clipper_control.ZclipEnable();
+    key.clip_space = regs.clipper_control.clip_space;
+    key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
+    key.prim_type = regs.primitive_type;
+    // bbport: a quad list becomes a triangle list the draw indexes (QuadsAsTriangles): not for
+    // indirect draws or with primitive restart.
+    if (key.prim_type == AmdGpu::PrimitiveType::QuadList && QuadsAsTriangles() && !sel.indirect &&
+        !(regs.enable_primitive_restart & 1)) {
+        key.prim_type = AmdGpu::PrimitiveType::TriangleList;
+    }
+    key.polygon_mode = regs.polygon_control.PolyMode();
+    key.patch_control_points =
+        regs.stage_enable.hs_en ? regs.ls_hs_config.hs_input_control_points : 0;
+    key.logic_op = regs.color_control.rop3;
+    key.depth_samples = db_enabled ? regs.depth_buffer.NumSamples() : 1;
+    key.num_samples = key.depth_samples;
+    key.cb_shader_mask = regs.color_shader_mask;
+
+    const bool skip_cb_binding =
+        regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+
+    // Only potentially animated G-buffer draws may use the extra motion attachment. The
+    // ordinary stage variant is needed first to inspect the vertex shader's resources.
+    bool motion_possible = false;
+    {
+        u32 bound = 0;
+        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+        }
+        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
+                          !regs.color_buffers[Shader::MotionVectors::Output] &&
+                          regs.depth_buffer.DepthValid() &&
+                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
+                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
+    }
+    sel.motion = false;
+
+    // First pass to fill render target information needed by shader recompiler
+    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+        const auto& col_buf = regs.color_buffers[cb];
+        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+            // No attachment bound or writing to it is disabled.
+            continue;
+        }
+
+        // Fill color target information
+        auto& color_buffer = key.color_buffers[cb];
+        color_buffer.data_format = col_buf.GetDataFmt();
+        color_buffer.num_format = col_buf.GetNumberFmt();
+        color_buffer.num_conversion = col_buf.GetNumberConversion();
+        color_buffer.export_format = regs.color_export_format.GetFormat(cb);
+        color_buffer.swizzle = col_buf.Swizzle();
+
+        const auto& bc = regs.blend_control[cb];
+        color_buffer.blend_self_scale =
+            bc.enable && !col_buf.info.blend_bypass &&
+            (bc.color_func == AmdGpu::BlendControl::BlendFunc::Min ||
+             bc.color_func == AmdGpu::BlendControl::BlendFunc::Max) &&
+            bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
+            bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
+    }
+
+    // Compile and bind shader stages
+    if (!RefreshGraphicsStages(sel)) {
+        return false;
+    }
+    // bbport (RectsAsTriangles): a rect list whose vertex shader passes float attributes through
+    // is drawn as a triangle list, its 4th corners written by the rasterizer (ExpandRects).
+    if (key.prim_type == AmdGpu::PrimitiveType::RectList && RectsAsTriangles() && !sel.indirect &&
+        RectPassthrough(sel)) {
+        key.prim_type = AmdGpu::PrimitiveType::TriangleList;
+        if (!RefreshGraphicsStages(sel) || !RectPassthrough(sel)) {
+            key.prim_type = AmdGpu::PrimitiveType::RectList;
+            if (!RefreshGraphicsStages(sel)) {
+                return false;
+            }
+        }
+    }
+    if (motion_possible) {
+        const auto* vs = sel.infos[static_cast<u32>(Shader::SwStage::Vertex)];
+        if (vs) {
+            // Shaders with a bone palette (motion_history.h). Small skeletons (weapons,
+            // props) also include static world pieces: the rasterizer gives those
+            // history only while their constants change.
+            for (const auto& resource : vs->buffers) {
+                if (resource.IsSpecial()) continue;
+                const auto buffer = resource.GetSharp(*vs);
+                if (buffer.Valid() && buffer.GetStride() == 16 &&
+                    Motion::ClassifyBuffer(buffer.GetSize()) != Motion::BufferRole::Other) {
+                    sel.motion = true;
+                    break;
+                }
+            }
+        }
+        // BB_MOTION_SELECT_LOG=1: each G-buffer vertex shader once, with its buffer sizes
+        // and the selection, to find animated models that the size rule leaves out.
+        static const bool select_log = [] {
+            const char* value = std::getenv("BB_MOTION_SELECT_LOG");
+            return value && value[0] == '1';
+        }();
+        if (select_log && vs) {
+            std::string sizes;
+            for (const auto& resource : vs->buffers) {
+                if (resource.IsSpecial()) continue;
+                const auto buffer = resource.GetSharp(*vs);
+                sizes += fmt::format(" {}/{}", buffer.GetSize(), buffer.GetStride());
+            }
+            static std::mutex log_mutex;
+            static std::unordered_set<u64> logged;
+            std::scoped_lock lock{log_mutex};
+            if (logged.insert(vs->pgm_hash ^ std::hash<std::string>{}(sizes)).second) {
+                std::printf("Motion select: vs %016llx %s, buffers (size/stride):%s\n",
+                            static_cast<unsigned long long>(vs->pgm_hash),
+                            sel.motion ? "ON " : "off", sizes.c_str());
+            }
+        }
+        // Keep the old broad path available for visual A/B tests.
+        static const bool all_motion = [] {
+            const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
+            return value && value[0] == '1';
+        }();
+        if (all_motion) {
+            sel.motion = true;
+        }
+        if (sel.motion && !RefreshGraphicsStages(sel)) {
+            return false;
+        }
+    }
+
+    // Second pass to mask out render targets not written by shader and fill remaining info
+    u8 color_samples = 0;
+    bool all_color_samples_same = true;
+    for (s32 cb = 0; cb < key.num_color_attachments && !skip_cb_binding; ++cb) {
+        const auto& col_buf = regs.color_buffers[cb];
+        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        if (!col_buf || !target_mask) {
+            continue;
+        }
+        if ((key.mrt_mask & (1u << cb)) == 0) {
+            std::memset(&key.color_buffers[cb], 0, sizeof(Shader::PsColorBuffer));
+            continue;
+        }
+
+        // Fill color blending information
+        if (regs.blend_control[cb].enable && !col_buf.info.blend_bypass) {
+            key.blend_controls[cb] = regs.blend_control[cb];
+        }
+
+        // Apply swizzle to target mask
+        key.write_masks[cb] =
+            Backend::ColorWriteMask{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
+
+        // Fill color samples
+        const u8 prev_color_samples = std::exchange(color_samples, col_buf.NumSamples());
+        all_color_samples_same &= color_samples == prev_color_samples || prev_color_samples == 0;
+        key.color_samples[cb] = color_samples;
+        key.num_samples = std::max(key.num_samples, color_samples);
+    }
+
+    if (sel.motion) {
+        constexpr u32 mv = Shader::MotionVectors::Output;
+        key.motion_vectors = 1;
+        key.mrt_mask |= 1u << mv;
+        key.num_color_attachments = mv + 1;
+        auto& color_buffer = key.color_buffers[mv];
+        color_buffer.data_format = AmdGpu::DataFormat::Format32_32_32_32;
+        color_buffer.num_format = AmdGpu::NumberFormat::Float;
+        color_buffer.swizzle = AmdGpu::IdentityMapping;
+        key.write_masks[mv] = Backend::ColorWriteMask::All;
+        key.color_samples[mv] = 1;
+    }
+
+    // Force all color samples to match depth samples to avoid unsupported MSAA configuration
+    if (color_samples != 0) {
+        const bool depth_mismatch = db_enabled && color_samples != key.depth_samples;
+        if (!all_color_samples_same && !device.GetCapabilities().mixed_any_samples ||
+            all_color_samples_same && depth_mismatch && !device.GetCapabilities().mixed_depth_samples) {
+            key.color_samples.fill(key.depth_samples);
+            key.num_samples = key.depth_samples;
+        }
+    }
+
+    return true;
+}
+
+bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
+    const auto& regs = (*sel.regs);
+    auto& key = sel.graphics_key;
+    sel.fetch_shader = std::nullopt;
+
+    Shader::Backend::Bindings binding{};
+    Shader::Backend::Bindings domain_binding{};
+    const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
+        const auto stage_in_idx = static_cast<u32>(stage_in);
+        const auto stage_out_idx = static_cast<u32>(stage_out);
+        if (!regs.stage_enable.IsStageEnabled(stage_in_idx)) {
+            key.stage_hashes[stage_out_idx] = 0;
+            sel.infos[stage_out_idx] = nullptr;
+            return false;
+        }
+
+        const auto* pgm = regs.ProgramForStage(stage_in_idx);
+        if (!pgm || !pgm->Address<u32*>()) {
+            key.stage_hashes[stage_out_idx] = 0;
+            sel.infos[stage_out_idx] = nullptr;
+            return false;
+        }
+
+        const auto params = AmdGpu::GetParams(*pgm);
+        std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
+        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
+                 key.stage_hashes[stage_out_idx]) =
+            GetProgram(sel, stage_in, stage_out, params, binding);
+        if (fetch_shader_) {
+            sel.fetch_shader = fetch_shader_;
+        }
+        return true;
+    };
+
+    sel.infos.fill(nullptr);
+    sel.modules.fill({});
+
+    if (!bind_stage(HwStage::Fragment, SwStage::Fragment)) {
+        // No pixel shader: the clip-distance discard shader may still be needed, decided from
+        // this draw's registers, not a previous draw's fragment stage (bbport 0.6, 8185b88).
+        sel.runtime_infos[u32(SwStage::Fragment)] =
+            BuildRuntimeInfo(sel, HwStage::Fragment, SwStage::Fragment);
+    }
+
+    const auto* fs_info = sel.infos[static_cast<u32>(SwStage::Fragment)];
+    key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
+    key.num_color_attachments = std::bit_width(key.mrt_mask);
+
+    // bbport-switch v19: the v18 routing of 0x145 (LsHs + DYNAMIC_HS) to LsHs is reverted: the first
+    // such draw compiled hull shader 0xbed85319 and hit hull_shader_transform.cpp:424. 0x145 is
+    // skipped again, as before v18, but silently: the 10 s telemetry line counts it as skipped
+    // (no per-draw "unimplemented shader stage 325").
+    BbV18NoteStage(static_cast<u32>(regs.stage_enable.raw), static_cast<u32>(regs.stage_enable.raw));
+    switch (regs.stage_enable.raw) {
+    case AmdGpu::ShaderStageEnable::VgtStages::EsGs:
+        if (!device.GetCapabilities().geometry_shaders) {
+            NoteSkippedGeometryDraw();
+            return false;
+        }
+        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+            return false;
+        }
+        if (!bind_stage(HwStage::Export, SwStage::Vertex)) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+            return false;
+        }
+        break;
+    case AmdGpu::ShaderStageEnable::VgtStages::LsHs:
+        if (!device.GetCapabilities().tessellation) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+            return false;
+        }
+        domain_binding = binding;
+        if (!bind_stage(HwStage::Vertex, SwStage::TessellationEval)) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+            return false;
+        }
+        break;
+    case AmdGpu::ShaderStageEnable::VgtStages::LsHsEsGs:
+        if (!device.GetCapabilities().tessellation) {
+            return false;
+        }
+        if (!device.GetCapabilities().geometry_shaders) {
+            NoteSkippedGeometryDraw();
+            return false;
+        }
+        if (regs.vgt_gs_mode.onchip || regs.vgt_strmout_config.raw) {
+            LOG_WARNING(Render_Vulkan, "Geometry shader features unsupported, skipping");
+            return false;
+        }
+        if (!bind_stage(HwStage::Hull, SwStage::TessellationControl)) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Export, SwStage::TessellationEval)) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Local, SwStage::Vertex)) {
+            return false;
+        }
+        if (!bind_stage(HwStage::Geometry, SwStage::Geometry)) {
+            return false;
+        }
+        break;
+    case AmdGpu::ShaderStageEnable::VgtStages::Vs:
+        bind_stage(HwStage::Vertex, SwStage::Vertex);
+        break;
+    default:
+        BbV18NoteSkippedStage(static_cast<u32>(regs.stage_enable.raw));
+        return false;
+    }
+
+    if (FixedQuadProbe() &&
+        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::LsHs) {
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const auto* hs = sel.infos[u32(SwStage::TessellationControl)];
+            const auto* ls = sel.infos[u32(SwStage::Vertex)];
+            const auto* ds = sel.infos[u32(SwStage::TessellationEval)];
+            std::printf("Fixed quad selection: primitive %u, restart %u, hull outer %u, "
+                        "local outputs %u, domain stride %u, patches %u, fetch %u\n",
+                        u32(key.prim_type), regs.enable_primitive_restart & 1,
+                        hs ? hs->fixed_quad_outer : 0, ls ? ls->fixed_quad_output_count : 0,
+                        sel.runtime_infos[u32(SwStage::TessellationEval)].sw.tes.hs_output_cp_stride,
+                        ds ? ds->uses_patches : 0, bool(sel.fetch_shader));
+        }
+    }
+
+    if (FixedQuadTrianglesEnabled() && sel.allow_fixed_quad && !sel.worker && !sel.indirect &&
+        regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::LsHs &&
+        key.prim_type == AmdGpu::PrimitiveType::PatchPrimitive &&
+        !(regs.enable_primitive_restart & 1)) {
+        const auto hs_index = u32(SwStage::TessellationControl);
+        const auto ds_index = u32(SwStage::TessellationEval);
+        const auto ls_index = u32(SwStage::Vertex);
+        const auto* hs = sel.infos[hs_index];
+        const auto* ds = sel.infos[ds_index];
+        const auto* ls = sel.infos[ls_index];
+        Shader::TessellationDataConstantBuffer tess_constants{};
+        if (hs) hs->ReadTessConstantBuffer(tess_constants);
+        const u32 count = Common::AlignUp(tess_constants.hs_cp_stride, 16) >> 4;
+        bool eligible = hs && ds && ls && hs->fixed_quad_outer && !ds->uses_patches &&
+                        !ds->loads.GetAny(Shader::IR::Attribute::InstanceId) &&
+                        ls->fixed_quad_output_count == count && count < MaxVertexBufferCount &&
+                        sel.fetch_shader;
+        const char* reject = eligible ? "none" : "base";
+        if (eligible) {
+            using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+            std::array<bool, Shader::IR::NumParams> needed{};
+            for (u32 i = 0; i < count * 4; ++i) {
+                const auto source = ls->fixed_quad_outputs[i].source_attr;
+                if (source != 0xFF) needed[source] = true;
+            }
+            for (const auto& attr : sel.fetch_shader->attributes) {
+                if (attr.semantic >= needed.size() || !needed[attr.semantic]) continue;
+                const auto buffer = attr.GetSharp(*ls);
+                if (attr.GetStepRate() != InstanceIdType::None ||
+                    FixedQuadCpuComponents(buffer.GetDataFmt(), buffer.GetNumberFmt()) == 0) {
+                    eligible = false;
+                    reject = "fetch format or step rate";
+                    if (FixedQuadProbe()) {
+                        static std::atomic<u32> printed_format{0};
+                        if (printed_format.fetch_add(1, std::memory_order_relaxed) < 4)
+                            std::printf("Fixed quad fetch rejection: semantic %u, format %u/%u, "
+                                        "step %u\n", attr.semantic, u32(buffer.GetDataFmt()),
+                                        u32(buffer.GetNumberFmt()), u32(attr.GetStepRate()));
+                    }
+                    break;
+                }
+            }
+            for (u32 i = 0; eligible && i < count * 4; ++i) {
+                const auto& source = ls->fixed_quad_outputs[i];
+                if (source.source_attr == 0xFF) continue;
+                const auto it = std::ranges::find_if(sel.fetch_shader->attributes,
+                    [&](const auto& attr) { return attr.semantic == source.source_attr; });
+                eligible = it != sel.fetch_shader->attributes.end() &&
+                           source.source_comp < FixedQuadCpuComponents(
+                               it->GetSharp(*ls).GetDataFmt(),
+                               it->GetSharp(*ls).GetNumberFmt());
+                if (!eligible) reject = "source component";
+            }
+        }
+        if (FixedQuadProbe()) {
+            static std::atomic<u32> reported_eligibility{0};
+            if (reported_eligibility.fetch_add(1, std::memory_order_relaxed) < 16) {
+                std::printf("Fixed quad eligibility: %u, domain attributes %u, reject %s\n",
+                            eligible, count, reject);
+            }
+        }
+        if (eligible) {
+            const u32 outer = hs->fixed_quad_outer;
+            sel.runtime_infos[ds_index].InitFromTessConstants(tess_constants);
+            const size_t module_key = HashCombine(static_cast<u64>(key.stage_hashes[ds_index]),
+                                                  static_cast<u64>(outer));
+            auto module = fixed_quad_modules.find(module_key);
+            if (module == fixed_quad_modules.end()) {
+                const auto params = AmdGpu::GetParams(regs.vs_program);
+                Shader::Info vertex_info{HwStage::Vertex, SwStage::TessellationEval, params};
+                auto vertex_runtime = sel.runtime_infos[ds_index];
+                vertex_runtime.fixed_quad_vertex = true;
+                vertex_runtime.fixed_quad_vertex_count = 0;
+                auto vertex_binding = domain_binding;
+                if (profile.stage_bindings) {
+                    vertex_binding.EnterStage(u32(SwStage::TessellationEval));
+                }
+                const auto ir = Shader::TranslateProgram(params.code, pools, vertex_info,
+                                                         vertex_runtime, profile);
+                auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, vertex_runtime, ir,
+                                                              vertex_binding);
+                module = fixed_quad_modules
+                             .emplace(module_key, MakeShader(spv, "fixed quad vertex shader"))
+                             .first;
+            }
+            key.fixed_quad_outer = outer;
+            key.prim_type = AmdGpu::PrimitiveType::TriangleList;
+            sel.runtime_infos[ds_index].fixed_quad_vertex = true;
+            sel.runtime_infos[ds_index].fixed_quad_vertex_count = 0;
+            sel.modules[ds_index] = module->second;
+            sel.modules[hs_index] = {};
+            sel.modules[ls_index] = {};
+        }
+    }
+
+    const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
+    // bbport: a draw whose vertex buffer table pointer is null has no vertex input to build:
+    // skipped (Supermedo/bloodborne_pc 2c4ddeb).
+    if (vs_info && sel.fetch_shader) {
+        for (const auto& attrib : sel.fetch_shader->attributes) {
+            if (vs_info->UdPointerNull(attrib.sgpr_base)) {
+                static std::atomic<u32> reported{0};
+                if (reported.fetch_add(1, std::memory_order_relaxed) < 5) {
+                    std::printf("GPU: draw skipped: its vertex buffer table pointer is null\n");
+                }
+                return false;
+            }
+        }
+    }
+    if (vs_info && sel.fetch_shader && !device.GetCapabilities().dynamic_vertex_input) {
+        // Without vertex input dynamic state, the pipeline needs to specialize on format.
+        // Stride will still be handled outside the pipeline using dynamic state.
+        u32 vertex_binding = 0;
+        for (const auto& attrib : sel.fetch_shader->attributes) {
+            const auto& buffer = attrib.GetSharp(*vs_info);
+            ASSERT_MSG(vertex_binding < MaxVertexBufferCount,
+                       "Vertex attribute binding count exceeded limit: {} >= {}", vertex_binding,
+                       MaxVertexBufferCount);
+            key.vertex_buffer_formats[vertex_binding++] =
+                Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(), buffer.GetNumberFmt());
+        }
+    }
+
+    return true;
+}
+
+bool PipelineCache::RefreshComputeKey() {
+    Shader::Backend::Bindings binding{};
+    const auto& cs_pgm = liverpool->GetCsRegs();
+    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
+        GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
+    return true;
+}
+
+// bbport: BB_SHADER_LOG=1 (N2.5): one line per new shader variant, with its conversion time; for a
+// program's first variant a summary of what it is specialized for, for a later one which parts
+// differ from the first (what an ahead-of-time conversion would have to predict).
+static bool ShaderLogOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SHADER_LOG");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+static void LogVariant(u64 pgm_hash, Shader::HwStage stage, size_t perm_idx, double ms,
+                       const Shader::StageSpecialization& spec, const Shader::StageSpecialization* first) {
+    std::string what;
+    if (!first) {
+        u32 attrib_int = 0, image_other = 0, image_int = 0, image_storage = 0, image_srgb = 0, formatted = 0;
+        for (const auto& a : spec.vs_attribs) {
+            attrib_int += a.num_class != AmdGpu::NumberClass::Float;
+        }
+        for (const auto& i : spec.images) {
+            image_other += i.type != AmdGpu::ImageType::Color2D;
+            image_int += i.is_integer;
+            image_storage += i.is_storage;
+            image_srgb += i.is_srgb;
+        }
+        for (const auto& b : spec.buffers) {
+            formatted += b.is_formatted;
+        }
+        what = fmt::format("attribs {} ({} integer), images {} ({} not 2D, {} integer, {} storage, {} sRGB), buffers "
+                           "{} ({} formatted), samplers {}, fmasks {}",
+                           spec.vs_attribs.size(), attrib_int, spec.images.size(), image_other, image_int,
+                           image_storage, image_srgb, spec.buffers.size(), formatted, spec.samplers.size(),
+                           spec.fmasks.size());
+    } else {
+        what = "differs in";
+        auto part = [&](bool differs, const char* name) {
+            if (differs) {
+                what += ' ';
+                what += name;
+            }
+        };
+        part(spec.vs_attribs != first->vs_attribs, "attribs");
+        part(spec.runtime_info != first->runtime_info, "runtime-info");
+        part(spec.fetch_shader_data != first->fetch_shader_data, "fetch");
+        part(spec.fmasks != first->fmasks, "fmasks");
+        part(spec.start != first->start, "bindings");
+        part(spec.buffers != first->buffers, "buffers");
+        part(spec.images != first->images, "images");
+        part(spec.samplers != first->samplers, "samplers");
+    }
+    std::printf("Shader variant: %016llx stage %u variant %zu, %.1f ms; %s\n",
+                static_cast<unsigned long long>(pgm_hash), static_cast<unsigned>(stage), perm_idx, ms,
+                what.c_str());
+}
+
+/// BB_SPIRV_LOG=1: each translation's program and SPIR-V hash.
+void LogSpirvProgram(const char* where, u64 program, std::span<const u32> spirv) {
+    static const bool wanted = [] {
+        const char* env = std::getenv("BB_SPIRV_LOG");
+        return env && env[0] == '1';
+    }();
+    if (wanted) {
+        std::printf("SPIR-V program: %s %llx %llx\n", where, static_cast<unsigned long long>(program),
+                    static_cast<unsigned long long>(XXH3_64bits(spirv.data(), spirv.size_bytes())));
+    }
+}
+
+VideoCore::Backend::ShaderHandle PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
+                                              const std::span<const u32>& code, size_t perm_idx,
+                                              Shader::Backend::Bindings& binding, bool cached,
+                                              std::vector<u32>* ahead_spv) {
+    LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
+             perm_idx != 0 ? "(permutation)" : "");
+    // bbport-switch v24: shader 0x2d7dc720 asks for the targeted submit-each trap (atomic flag
+    // only; this may be a compile thread). The recording thread arms it at its next command.
+    Breadcrumbs::TrapRequestFromCompile(info.pgm_hash);
+    DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
+    CompileTimer timer;
+
+    std::vector<u32> spv;
+    if (ahead_spv) {
+        // bbport-switch: a worker translated it (TakeAhead); the caller moved `info`,
+        // `runtime_info` and `binding` on as this translation leaves them.
+        spv = std::move(*ahead_spv);
+        LogSpirvProgram("play", info.pgm_hash, spv);
+    } else {
+    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+    const auto binding_before_emit = binding;
+    spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    LogSpirvProgram("play", info.pgm_hash, spv);
+    const bool fixed_quad_probe = FixedQuadProbe();
+    if (fixed_quad_probe && info.sw_stage == SwStage::TessellationControl) {
+        std::printf("Fixed quad hull eligibility: outer %u\n", info.fixed_quad_outer);
+    }
+    if (fixed_quad_probe && info.hw_stage == HwStage::Local) {
+        std::printf("Fixed quad local output map: %u attributes\n",
+                    info.fixed_quad_output_count);
+    }
+    if (fixed_quad_probe && info.sw_stage == SwStage::TessellationEval &&
+        runtime_info.sw.tes.tess_type == AmdGpu::TessellationType::Quad &&
+        info.uses_patches == 0) {
+        auto vertex_info = runtime_info;
+        vertex_info.fixed_quad_vertex = true;
+        vertex_info.fixed_quad_vertex_count = 36;
+        auto probe_binding = binding_before_emit;
+        auto vertex_spv =
+            Shader::Backend::SPIRV::EmitSPIRV(profile, vertex_info, ir_program, probe_binding);
+        DumpShader(vertex_spv, info.pgm_hash, info.hw_stage, perm_idx, "fixed-vertex.spv");
+        ReleaseShader(MakeShader(vertex_spv, {}));
+        std::printf("Fixed quad vertex module: %zu words, %u patch inputs\n", vertex_spv.size(),
+                    std::popcount(info.uses_patches));
+    }
+    }
+    DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
+
+    auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
+    const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    if (is_patched) {
+        LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
+    }
+    const auto name = GetShaderName(info.hw_stage, info.pgm_hash, perm_idx);
+    const VideoCore::Backend::ShaderHandle module =
+        MakeShader(is_patched ? std::span<const u32>{*patch} : std::span<const u32>{spv}, name);
+
+    if (EmulatorSettings.IsShaderCollect()) {
+        DebugState.CollectShader(name, info.sw_stage, NativeModule(module), spv, code,
+                                 patch ? *patch : std::span<const u32>{}, is_patched);
+    }
+    if (cached) {
+        RegisterShaderBinary(std::move(spv), info.pgm_hash, perm_idx);
+    }
+    return module;
+}
+
+size_t PipelineCache::NewPermutationIndex(u64 program_hash, size_t in_memory, bool cached) {
+    const auto it = cached_permutations.find(program_hash);
+    const size_t index = it == cached_permutations.end() ? in_memory : std::max(in_memory, it->second);
+    if (cached) {
+        cached_permutations[program_hash] = index + 1;
+    }
+    return index;
+}
+
+// bbport-switch: worker translations, counted for BB_FRAME_STATS.
+std::atomic<u32> g_bb_ahead_made;   ///< translated by draw-preparation workers
+std::atomic<u32> g_bb_ahead_used;   ///< taken by the GPU thread instead of translating
+std::atomic<u32> g_bb_ahead_unfit;  ///< not taken: the draw's data no longer matched
+std::atomic<u64> g_bb_ahead_wait_ns; ///< the GPU thread waiting for a worker to finish one
+
+namespace {
+/// BB_SHADER_AHEAD: draw-preparation workers translate the shaders they meet before the GPU
+/// thread needs them. On by default on Switch (0 turns it off), where every renderer thread has
+/// the GPU thread's 4 MiB stack and the SRT walker is a portable program; elsewhere with 1.
+bool AheadOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_SHADER_AHEAD");
+#ifdef __SWITCH__
+        const bool wanted = !env || env[0] != '0';
+#else
+        const bool wanted = env && env[0] == '1';
+#endif
+        // The fixed quad probe needs the IR the translation leaves on the GPU thread.
+        const bool on = wanted && Shader::UsePortableSrtWalker() && !FixedQuadProbe();
+        std::printf("Shader translation: %s\n",
+                    on ? "on draw-preparation workers too (BB_SHADER_AHEAD=0 turns it off)"
+                       : "on the GPU thread only");
+        return on;
+    }();
+    return on;
+}
+
+u64 AheadKey(u64 hash, const Shader::RuntimeInfo& runtime_info,
+             const Shader::Backend::Bindings& binding) {
+    return HashCombine(HashCombine(hash, XXH3_64bits(&runtime_info, sizeof(runtime_info))),
+                       XXH3_64bits(&binding, sizeof(binding)));
+}
+
+/// Results waiting for the GPU thread. Ones it never takes (it found a module that fits before
+/// reaching the draw) are dropped after a few seconds.
+constexpr size_t MaxAheadResults = 96;
+constexpr auto AheadKeep = std::chrono::seconds(5);
+
+#ifndef __SWITCH__
+/// Off Switch, workers have the system's small stack (512 KiB on macOS): each runs its
+/// translations on a thread of its own with the translator's stack, one at a time.
+class AheadThread {
+public:
+    AheadThread() {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        pthread_create(&thread, &attr, [](void* self) -> void* {
+            static_cast<AheadThread*>(self)->Loop();
+            return nullptr;
+        }, this);
+        pthread_attr_destroy(&attr);
+    }
+    void Run(const std::function<void()>& job) {
+        std::unique_lock lk{mutex};
+        current = &job;
+        cv.notify_all();
+        cv.wait(lk, [this] { return current == nullptr; });
+    }
+
+private:
+    void Loop() {
+        std::unique_lock lk{mutex};
+        for (;;) {
+            cv.wait(lk, [this] { return current != nullptr; });
+            lk.unlock();
+            (*current)();
+            lk.lock();
+            current = nullptr;
+            cv.notify_all();
+        }
+    }
+    std::mutex mutex;
+    std::condition_variable cv;
+    const std::function<void()>* current = nullptr;
+};
+#endif
+
+/// `job` where the translator has its stack: this thread on Switch, else the worker's own
+/// ahead thread (kept for the process, as the workers are).
+void RunWithTranslatorStack(const std::function<void()>& job) {
+#ifdef __SWITCH__
+    job();
+#else
+    thread_local AheadThread* thread = new AheadThread;
+    thread->Run(job);
+#endif
+}
+} // namespace
+
+void PipelineCache::TranslateAhead(HwStage hw_stage, SwStage sw_stage,
+                                   const Shader::ShaderParams& params,
+                                   Shader::RuntimeInfo runtime_info,
+                                   Shader::Backend::Bindings& binding) {
+    if (!AheadOn()) {
+        return;
+    }
+    using State = AheadEntry::State;
+    const u64 key = AheadKey(params.hash, runtime_info, binding);
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::scoped_lock lk{ahead_mutex};
+        if (const auto it = ahead_results.find(key); it != ahead_results.end()) {
+            // Another worker has it, or the GPU thread: on past this stage once it is known.
+            if (it->second.state == State::Done) {
+                binding = it->second.result->binding_after;
+            }
+            return;
+        }
+        if (ahead_results.size() >= MaxAheadResults / 2) {
+            for (auto it = ahead_results.begin(); it != ahead_results.end();) {
+                const bool finished = it->second.state == State::Done ||
+                                      it->second.state == State::Failed;
+                it = finished && now - it->second.made > AheadKeep ? ahead_results.erase(it)
+                                                                   : std::next(it);
+            }
+        }
+        if (ahead_results.size() >= MaxAheadResults) {
+            return;
+        }
+        ahead_results.emplace(key, AheadEntry{State::Pending, nullptr, now});
+    }
+
+    // The code is the pending draw's and the user data this worker's copy of its registers,
+    // both valid until this returns; what the translation reads through pointers may not be,
+    // as for the worker's own walk (GetProgram). The GPU thread checks the result against its
+    // own data before it takes it (TakeAhead).
+    auto result = std::make_unique<AheadResult>();
+    bool done = false;
+    RunWithTranslatorStack([&] {
+        thread_local Shader::Pools* pools = new Shader::Pools;
+        sigjmp_buf recover;
+        if (sigsetjmp(recover, 0)) {
+            runtime_fault_recover = nullptr;
+            return;
+        }
+        runtime_fault_recover = &recover;
+        try {
+            result->info = Shader::Info{hw_stage, sw_stage, params};
+            result->runtime_after = runtime_info;
+            result->binding_after = binding;
+            const auto ir = Shader::TranslateProgram(params.code, *pools, result->info,
+                                                     result->runtime_after, profile);
+            result->spv = Shader::Backend::SPIRV::EmitSPIRV(profile, result->runtime_after, ir,
+                                                            result->binding_after);
+            result->spec.emplace(result->info, runtime_info, profile, binding);
+            done = true;
+        } catch (...) {
+        }
+        runtime_fault_recover = nullptr;
+    });
+    const auto binding_after = result->binding_after;
+    {
+        std::scoped_lock lk{ahead_mutex};
+        if (const auto it = ahead_results.find(key);
+            it != ahead_results.end() && it->second.state == State::Pending) {
+            it.value() = AheadEntry{done ? State::Done : State::Failed,
+                                    done ? std::move(result) : nullptr,
+                                    std::chrono::steady_clock::now()};
+        }
+    }
+    ahead_done.notify_all();
+    if (done) {
+        ++g_bb_ahead_made;
+        binding = binding_after;
+    }
+}
+
+std::unique_ptr<PipelineCache::AheadResult> PipelineCache::TakeAhead(
+    u64 key, const Shader::ShaderParams& params, const Shader::RuntimeInfo& runtime_before,
+    const Shader::Backend::Bindings& start) {
+    if (!AheadOn()) {
+        return nullptr;
+    }
+    using State = AheadEntry::State;
+    std::unique_ptr<AheadResult> result;
+    {
+        std::unique_lock lk{ahead_mutex};
+        auto it = ahead_results.find(key);
+        if (it != ahead_results.end() && it->second.state == State::Pending) {
+            const auto wait_start = std::chrono::steady_clock::now();
+            ahead_done.wait(lk, [&] {
+                it = ahead_results.find(key);
+                return it == ahead_results.end() || it->second.state != State::Pending;
+            });
+            g_bb_ahead_wait_ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - wait_start)
+                                          .count());
+        }
+        if (it != ahead_results.end() && it->second.state == State::Done) {
+            result = std::move(it.value().result);
+        }
+        // Workers leave it alone until the GPU thread has made it (ReleaseAhead).
+        AheadEntry taken{State::Taken, nullptr, std::chrono::steady_clock::now()};
+        if (it != ahead_results.end()) {
+            it.value() = std::move(taken);
+        } else {
+            ahead_results.emplace(key, std::move(taken));
+        }
+    }
+    if (!result) {
+        return nullptr;
+    }
+    // The SPIR-V fits this draw when its resources read the same from this draw's data as from
+    // the worker's: the test that lets draws share a module (Program::modules).
+    auto& info = result->info;
+    info.pgm_base = params.Base();
+    info.user_data = params.user_data;
+    info.RefreshFlatBuf();
+    const Shader::StageSpecialization now(info, runtime_before, profile, start);
+    if (!(now == *result->spec)) {
+        ++g_bb_ahead_unfit;
+        return nullptr;
+    }
+    ++g_bb_ahead_used;
+    return result;
+}
+
+void PipelineCache::ReleaseAhead(u64 key) {
+    if (!AheadOn()) {
+        return;
+    }
+    std::scoped_lock lk{ahead_mutex};
+    if (const auto it = ahead_results.find(key);
+        it != ahead_results.end() && it->second.state == AheadEntry::State::Taken) {
+        ahead_results.erase(it);
+    }
+}
+
+PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage hw_stage,
+                                                SwStage sw_stage,
+                                                const Shader::ShaderParams& params,
+                                                Shader::Backend::Bindings& binding) {
+    auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    if (profile.stage_bindings && sw_stage != SwStage::Compute) {
+        binding.EnterStage(u32(sw_stage));
+    }
+    if (sel.worker) {
+        // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
+        auto& worker = *sel.worker;
+        std::shared_lock lk{programs_mutex};
+        const auto found_program = program_cache.find(params.hash);
+        if (found_program == program_cache.end() || !found_program->second->info_template) {
+            worker.failed = true;
+            // A program the shader pre-cache loaded gets its template from the GPU thread's
+            // first use: it needs no translation.
+            const bool missing = found_program == program_cache.end();
+            lk.unlock();
+            if (missing) {
+                TranslateAhead(hw_stage, sw_stage, params, runtime_info, binding);
+            }
+            return {};
+        }
+        const Program* program = found_program->second.get();
+        auto [it_info, new_info] = worker.infos.try_emplace(program, *program->info_template);
+        auto& info = it_info->second;
+        info.pgm_base = params.Base();
+        info.user_data = params.user_data;
+        // The walk of resource tables and the fetch shader parse read guest memory through
+        // pointers in the registers; ahead of the GPU thread that memory may already be
+        // reused. A fault returns here (runtime_fault_recover) and the draw is left to the GPU
+        // thread. A jump out of the specialization leaks its partial allocations (rare).
+        sigjmp_buf recover;
+        if (sigsetjmp(recover, 0)) {
+            worker.failed = true;
+            return {};
+        }
+        runtime_fault_recover = &recover;
+        info.RefreshFlatBuf();
+        auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+        runtime_fault_recover = nullptr;
+        const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
+        if (it == program->modules.end()) {
+            worker.failed = true;
+            lk.unlock();
+            TranslateAhead(hw_stage, sw_stage, params, runtime_info, binding);
+            return {};
+        }
+        info.AddBindings(binding);
+        const size_t perm_idx = std::distance(program->modules.begin(), it);
+        worker.stages.push_back(
+            {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
+        return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
+                               HashCombine(params.hash, perm_idx));
+    }
+
+    // Motion vertex shaders are never loaded from the cache (LoadShaderMeta): not written either.
+    const bool cached = !(hw_stage == HwStage::Vertex && runtime_info.hw.vs.motion_vectors);
+    auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
+    if (it_pgm == program_cache.end()) {
+        auto start = binding;
+        const size_t perm_idx = NewPermutationIndex(params.hash, 0, cached);
+        const auto compile_start = std::chrono::steady_clock::now();
+        // A worker's translation of it, checked against this draw's data.
+        const u64 ahead_key = AheadKey(params.hash, runtime_info, start);
+        auto ahead = TakeAhead(ahead_key, params, runtime_info, start);
+        std::unique_ptr<Program> new_program;
+        if (ahead) {
+            new_program = std::make_unique<Program>(std::move(ahead->info));
+            runtime_info = ahead->runtime_after;
+            binding = ahead->binding_after;
+        } else {
+            new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
+        }
+        const auto module = CompileModule(new_program->info, runtime_info, params.code, perm_idx,
+                                          binding, cached, ahead ? &ahead->spv : nullptr);
+        auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+        if (ShaderLogOn()) {
+            LogVariant(params.hash, hw_stage, perm_idx,
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start)
+                           .count(),
+                       spec, nullptr);
+        }
+        const auto perm_hash = HashCombine(params.hash, perm_idx);
+
+        if (cached) {
+            RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+        }
+        new_program->InsertPermut(module, std::move(spec), perm_idx);
+        new_program->info_template = std::make_unique<Shader::Info>(new_program->info);
+        Program* program = new_program.get();
+        {
+            std::unique_lock lk{programs_mutex};
+            program_cache.emplace(params.hash, std::move(new_program));
+        }
+        ReleaseAhead(ahead_key);
+        return std::make_tuple(&program->info, module,
+                               program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+    }
+
+    auto& program = it_pgm.value();
+    if (!program->info_template) {
+        // Programs loaded by the pipeline cache warm-up get their template on first use.
+        std::unique_lock lk{programs_mutex};
+        program->info_template = std::make_unique<Shader::Info>(program->info);
+    }
+    auto& info = program->info;
+    info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
+    info.user_data = params.user_data;
+    info.RefreshFlatBuf();
+    auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+
+    size_t perm_idx = program->modules.size();
+    u64 perm_hash{};
+
+    VideoCore::Backend::ShaderHandle module{};
+
+    // bbport: consecutive draws of a program almost always use the same permutation.
+    auto it = program->last_used < program->modules.size() &&
+                      program->modules[program->last_used].spec == spec
+                  ? program->modules.begin() + program->last_used
+                  : std::ranges::find(program->modules, spec, &Program::Module::spec);
+    if (it != program->modules.end()) {
+        program->last_used = std::distance(program->modules.begin(), it);
+    }
+    if (it == program->modules.end()) {
+        perm_idx = NewPermutationIndex(params.hash, perm_idx, cached);
+        perm_hash = HashCombine(params.hash, perm_idx);
+        const auto compile_start = std::chrono::steady_clock::now();
+        // A worker's translation of it, checked against this draw's data.
+        const u64 ahead_key = AheadKey(params.hash, runtime_info, binding);
+        if (auto ahead = TakeAhead(ahead_key, params, runtime_info, binding)) {
+            runtime_info = ahead->runtime_after;
+            binding = ahead->binding_after;
+            module = CompileModule(ahead->info, runtime_info, params.code, perm_idx, binding,
+                                   cached, &ahead->spv);
+        } else {
+            auto new_info = Shader::Info(hw_stage, sw_stage, params);
+            module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, cached);
+        }
+        if (ShaderLogOn()) {
+            LogVariant(params.hash, hw_stage, perm_idx,
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start)
+                           .count(),
+                       spec, program->modules.empty() ? nullptr : &program->modules.front().spec);
+        }
+
+        if (cached) {
+            RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
+        }
+        {
+            std::unique_lock lk{programs_mutex};
+            program->InsertPermut(module, std::move(spec), perm_idx);
+        }
+        ReleaseAhead(ahead_key);
+    } else {
+        info.AddBindings(binding);
+        module = it->module;
+        perm_idx = std::distance(program->modules.begin(), it);
+        perm_hash = HashCombine(params.hash, perm_idx);
+    }
+    return std::make_tuple(&program->info, module,
+                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+}
+
+VideoCore::Backend::ShaderHandle PipelineCache::MakeShader(std::span<const u32> spirv,
+                                                           std::string_view name) {
+    const auto shader = device.CreateShader(spirv, name);
+    ASSERT_MSG(shader.handle, "Failed to compile SPIR-V shader {}", name);
+    return shader.handle;
+}
+
+void PipelineCache::ReleaseShader(VideoCore::Backend::ShaderHandle module) {
+    device.DestroyShader(module);
+}
+
+vk::ShaderModule PipelineCache::NativeModule(VideoCore::Backend::ShaderHandle module) {
+    return module ? vk::ShaderModule{reinterpret_cast<VkShaderModule>(
+                        device.NativeHandle(module))}
+                  : vk::ShaderModule{};
+}
+
+std::optional<VideoCore::Backend::ShaderHandle> PipelineCache::ReplaceShader(
+    VideoCore::Backend::ShaderHandle module,
+                                                             std::span<const u32> spv_code) {
+    std::optional<VideoCore::Backend::ShaderHandle> new_module{};
+    for (const auto& [_, program] : program_cache) {
+        for (auto& m : program->modules) {
+            if (m.module == module) {
+                ReleaseShader(m.module);
+                m.module = MakeShader(spv_code, {});
+                new_module = m.module;
+            }
+        }
+    }
+    if (module_related_pipelines.contains(module)) {
+        auto& pipeline_keys = module_related_pipelines[module];
+        for (auto& key : pipeline_keys) {
+            if (std::holds_alternative<GraphicsPipelineKey>(key)) {
+                auto& graphics_key = std::get<GraphicsPipelineKey>(key);
+                std::erase_if(late_unregistered,
+                              [&](const LateEntry& entry) { return entry.key == graphics_key; });
+                graphics_pipelines.erase(graphics_key);
+            } else if (std::holds_alternative<ComputePipelineKey>(key)) {
+                auto& compute_key = std::get<ComputePipelineKey>(key);
+                compute_pipelines.erase(compute_key);
+            }
+        }
+    }
+    return new_module;
+}
+
+std::string PipelineCache::GetShaderName(Shader::HwStage stage, u64 hash,
+                                         std::optional<size_t> perm) {
+    if (perm) {
+        return fmt::format("{}_{:#018x}_{}", stage, hash, *perm);
+    }
+    return fmt::format("{}_{:#018x}", stage, hash);
+}
+
+void PipelineCache::DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage,
+                               size_t perm_idx, std::string_view ext) {
+    if (!EmulatorSettings.IsDumpShaders()) {
+        return;
+    }
+
+    using namespace Common::FS;
+    const auto dump_dir = GetUserPath(PathType::ShaderDir) / "dumps";
+    if (!std::filesystem::exists(dump_dir)) {
+        std::filesystem::create_directories(dump_dir);
+    }
+    const auto filename = fmt::format("{}.{}", GetShaderName(stage, hash, perm_idx), ext);
+    const auto file = IOFile{dump_dir / filename, FileAccessMode::Create};
+    file.WriteSpan(code);
+}
+
+std::optional<std::vector<u32>> PipelineCache::GetShaderPatch(u64 hash, Shader::HwStage stage,
+                                                              size_t perm_idx,
+                                                              std::string_view ext) {
+
+    using namespace Common::FS;
+    const auto patch_dir = GetUserPath(PathType::ShaderDir) / "patch";
+    if (!std::filesystem::exists(patch_dir)) {
+        std::filesystem::create_directories(patch_dir);
+    }
+    const auto filename = fmt::format("{}.{}", GetShaderName(stage, hash, perm_idx), ext);
+    const auto filepath = patch_dir / filename;
+    if (!std::filesystem::exists(filepath)) {
+        return {};
+    }
+    const auto file = IOFile{patch_dir / filename, FileAccessMode::Read};
+    std::vector<u32> code(file.GetSize() / sizeof(u32));
+    file.Read(code);
+    return code;
+}
+} // namespace Vulkan

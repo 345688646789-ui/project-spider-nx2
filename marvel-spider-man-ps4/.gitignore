@@ -1,0 +1,27 @@
+# Build artifacts & recompiled game output (never commit!)
+build/
+work/
+release/
+*.o
+*.a
+*.elf
+*.nro
+*.nacp
+*.bin
+*.pkg
+*.gp4
+*.sfo
+*.log
+*.bak
+*.xz
+*.so
+*.dylib
+*.exe
+__pycache__/
+*.pyc
+.DS_Store
+
+# User game dumps & console logs
+eboot*
+CUSA*/
+logs/

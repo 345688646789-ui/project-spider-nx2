@@ -1,0 +1,214 @@
+# The project's names for classes the executable does not name, by the address of their virtual
+# function table in the 1.09 executable. Columns: table, name, evidence. Read by tools/recomp/names.py.
+0x52e7bc0	LensSimuPass	calls the LensSimu shaders
+0x52e7dc0	LensSimu2Pass	calls the LensSimu2 shaders
+0x52e7f50	MotionBlurPass	calls the MotionBlur shaders
+0x52e9b00	ToneMapPass	calls the ToneMap shaders
+0x535fc50	DdsTextureLoader	creates textures from DDS files
+0x53b8450	PostEffectRenderer	its constructor builds the lens, tone map and motion blur passes
+0x52c6320	Json::Value	writes null, booleans, numbers, strings, arrays and objects by type
+0x52fe680	FD4PerfGroup	its constructor or destructor says this name, no other class does
+0x5318aa0	SprjRouteManager	its constructor or destructor says this name, no other class does
+0x531aa60	SprjAiScriptPerf	its constructor or destructor says this name, no other class does
+0x531c620	SprjTeamAi	its constructor or destructor says this name, no other class does
+0x531c970	SprjEmkConditionHolder	its constructor or destructor says this name, no other class does
+0x531c990	SprjEmkEventIns	its constructor or destructor says this name, no other class does
+0x53203d0	SprjObjActInfo	its constructor or destructor says this name, no other class does
+0x5327a50	MenuContentsHelpManImp	its constructor or destructor says this name, no other class does
+0x533dc40	ChrMake_IconGrid	its constructor or destructor says this name, no other class does
+0x533e9b0	ChrMake_OriginSelect	its constructor or destructor says this name, no other class does
+0x533efa0	ChrMakeCommandList	its constructor or destructor says this name, no other class does
+0x534bc80	SprjRemoEnvSfxSlot	its constructor or destructor says this name, no other class does
+0x534bcd0	SprjRemoEnvSoundSlot	its constructor or destructor says this name, no other class does
+0x534df50	CSEzOffscreenRend	its constructor or destructor says this name, no other class does
+0x5350380	EzWork_NpAuthDelayDelete	its constructor or destructor says this name, no other class does
+0x535aab0	SprjWorldBlockTalk	its constructor or destructor says this name, no other class does
+0x536e080	FrpgNetNodeDbItem	its constructor or destructor says this name, no other class does
+0x537e4c0	GenDlgCtrl	its constructor or destructor says this name, no other class does
+0x5384cd0	MenuMsgTagMan	its constructor or destructor says this name, no other class does
+0x538d750	DbgMenuPad	its constructor or destructor says this name, no other class does
+0x53af820	DebugBootMenuPad	its constructor or destructor says this name, no other class does
+0x53afc10	SprjModelViewerPad	its constructor or destructor says this name, no other class does
+0x53b1c80	SprjTalkAction	its constructor or destructor says this name, no other class does
+0x53b2540	SprjMenuViewerPad	its constructor or destructor says this name, no other class does
+0x531b990	SprjAiUpdateTimeSchedular	its methods say this name, no other class does
+0x532dc40	FrpgHavokPerf	its methods say this name, no other class does
+0x533e0a0	ChrMake_SkinColorSelect	its methods say this name, no other class does
+0x535f850	BinderReader	reads a file entry from a bound archive, inflating it when flagged
+0x53a1950	SprjFD4Location	SprjFD4Location::updateTree works on it; the base of the location nodes
+0x53a0df0	SprjFD4LocationNode_53a0df0	its constructor builds the SprjFD4Location base, then its own table
+0x53a0e50	SprjFD4LocationNode_53a0e50	its constructor builds the SprjFD4Location base, then its own table
+0x53a0eb0	SprjFD4LocationNode_53a0eb0	its constructor builds the SprjFD4Location base, then its own table
+0x53a0f10	SprjFD4LocationNode_53a0f10	its constructor builds the SprjFD4Location base, then its own table
+0x53a0f70	SprjFD4LocationNode_53a0f70	its constructor builds the SprjFD4Location base, then its own table
+0x53a0fd0	SprjFD4LocationNode_53a0fd0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1030	SprjFD4LocationNode_53a1030	its constructor builds the SprjFD4Location base, then its own table
+0x53a10a0	SprjFD4LocationNode_53a10a0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1130	SprjFD4LocationNode_53a1130	its constructor builds the SprjFD4Location base, then its own table
+0x53a1190	SprjFD4LocationNode_53a1190	its constructor builds the SprjFD4Location base, then its own table
+0x53a11f0	SprjFD4LocationNode_53a11f0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1250	SprjFD4LocationNode_53a1250	its constructor builds the SprjFD4Location base, then its own table
+0x53a12b0	SprjFD4LocationNode_53a12b0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1310	SprjFD4LocationNode_53a1310	its constructor builds the SprjFD4Location base, then its own table
+0x53a1370	SprjFD4LocationNode_53a1370	its constructor builds the SprjFD4Location base, then its own table
+0x53a13d0	SprjFD4LocationNode_53a13d0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1440	SprjFD4LocationNode_53a1440	its constructor builds the SprjFD4Location base, then its own table
+0x53a14a0	SprjFD4LocationNode_53a14a0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1500	SprjFD4LocationNode_53a1500	its constructor builds the SprjFD4Location base, then its own table
+0x53a1560	SprjFD4LocationNode_53a1560	its constructor builds the SprjFD4Location base, then its own table
+0x53a15c0	SprjFD4LocationNode_53a15c0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1620	SprjFD4LocationNode_53a1620	its constructor builds the SprjFD4Location base, then its own table
+0x53a1680	SprjFD4LocationNode_53a1680	its constructor builds the SprjFD4Location base, then its own table
+0x53a1710	SprjFD4LocationNode_53a1710	its constructor builds the SprjFD4Location base, then its own table
+0x53a1770	SprjFD4LocationNode_53a1770	its constructor builds the SprjFD4Location base, then its own table
+0x53a17d0	SprjFD4LocationNode_53a17d0	its constructor builds the SprjFD4Location base, then its own table
+0x53a1830	SprjFD4LocationNode_53a1830	its constructor builds the SprjFD4Location base, then its own table
+0x53a1890	SprjFD4LocationNode_53a1890	its constructor builds the SprjFD4Location base, then its own table
+0x53a18f0	SprjFD4LocationNode_53a18f0	its constructor builds the SprjFD4Location base, then its own table
+0x52f1840	FD4TaskAddCommand	queued by addTask while the manager runs
+0x52f1810	FD4TaskRemoveCommand	queued by removeTaskDeferred while the manager runs
+0x52fe0b0	FD4TaskGroup	built by the group table with a debug page named TaskGroup
+0x52fe150	FD4TaskRunnerStep	stage object of the task runner: vf2 notifies and commits task changes
+0x52e63a0	GraphicsParamChannel_52e63a0	built by the graphics setting groups; fades a typed setting between named states
+0x52e6460	GraphicsParamChannel_52e6460	built by the graphics setting groups; fades a typed setting between named states
+0x52e6520	GraphicsParamChannel_52e6520	built by the graphics setting groups; fades a typed setting between named states
+0x52e65e0	GraphicsParamChannel_52e65e0	built by the graphics setting groups; fades a typed setting between named states
+0x52e66a0	GraphicsParamChannel_52e66a0	built by the graphics setting groups; fades a typed setting between named states
+0x52e6760	GraphicsParamChannel_52e6760	built by the graphics setting groups; fades a typed setting between named states
+0x52e6820	GraphicsParamChannel_52e6820	built by the graphics setting groups; fades a typed setting between named states
+0x52e68e0	GraphicsParamChannel_52e68e0	built by the graphics setting groups; fades a typed setting between named states
+0x52e69a0	GraphicsParamChannel_52e69a0	built by the graphics setting groups; fades a typed setting between named states
+0x52e6a60	GraphicsParamChannel_52e6a60	built by the graphics setting groups; fades a typed setting between named states
+0x52e6b20	GraphicsParamChannel_52e6b20	built by the graphics setting groups; fades a typed setting between named states
+0x52e6be0	GraphicsParamChannel_52e6be0	built by the graphics setting groups; fades a typed setting between named states
+0x52e6ca0	GraphicsParamChannel_52e6ca0	built by the graphics setting groups; fades a typed setting between named states
+0x52e6d60	GraphicsParamChannel_52e6d60	built by the graphics setting groups; fades a typed setting between named states
+0x52e6e20	GraphicsParamChannel_52e6e20	built by the graphics setting groups; fades a typed setting between named states
+0x52e6ee0	GraphicsParamChannel_52e6ee0	built by the graphics setting groups; fades a typed setting between named states
+0x530a380	D3D11DeviceContext	Map and UpdateSubresource in their published slots
+0x5308810	D3D11Device	the private data pair in its published slots; its Create slots build the classes below
+0x530b800	D3D11Texture1D	built by the device's CreateTexture1D slot
+0x530cdb0	D3D11Buffer	built by the device's CreateBuffer slot
+0x530bc00	D3D11Texture2D	GetDesc copies a 2D texture description
+0x530be80	D3D11Texture3D	GetDesc copies a 3D texture description
+0x530cc80	D3D11BlendState	built by the device's CreateBlendState slot
+0x530cfb0	D3D11DepthStencilState	built by the device's CreateDepthStencilState slot
+0x530d0e0	D3D11DepthStencilView	built by the device's CreateDepthStencilView slot
+0x530a870	D3D11InputLayout	built by the device's CreateInputLayout slot
+0x530ab90	D3D11Query	built by the device's CreateQuery slot
+0x530ace0	D3D11RasterizerState	built by the device's CreateRasterizerState slot
+0x530ae10	D3D11RenderTargetView	built by the device's CreateRenderTargetView slot
+0x530afe0	D3D11SamplerState	built by the device's CreateSamplerState slot
+0x530b5c0	D3D11ShaderResourceView	built by the device's CreateShaderResourceView slot
+0x530c100	D3D11UnorderedAccessView	built by the device's CreateUnorderedAccessView slot
+0x5309920	D3D11VertexShader	built by the device's CreateVertexShader slot
+0x53097a0	D3D11PixelShader	built by the device's CreatePixelShader slot
+0x5309860	D3D11GeometryShader	built by the device's CreateGeometryShader slot
+0x53096e0	D3D11HullShader	built by the device's CreateHullShader slot
+0x5309620	D3D11DomainShader	built by the device's CreateDomainShader slot
+0x5309560	D3D11ComputeShader	built by the device's CreateComputeShader slot
+0x530b130	D3D11VertexShaderImpl	derives from D3D11VertexShader
+0x530b190	D3D11HullShaderImpl	derives from D3D11HullShader
+0x530b1f0	D3D11DomainShaderImpl	derives from D3D11DomainShader
+0x530b250	D3D11GeometryShaderImpl	derives from D3D11GeometryShader
+0x530b2b0	D3D11PixelShaderImpl	derives from D3D11PixelShader
+0x530b310	D3D11ComputeShaderImpl	derives from D3D11ComputeShader
+0x52f1e60	FD4DebugMenuNode	its constructor numbers the node; the family draws and edits the debug menu
+0x52f1ef0	FD4DebugMenuItem_52f1ef0	derives from FD4DebugMenuNode
+0x52f2010	FD4DebugMenuItem_52f2010	derives from FD4DebugMenuNode
+0x52f2290	FD4DebugMenuItem_52f2290	derives from FD4DebugMenuNode
+0x52f2340	FD4DebugMenuItem_52f2340	derives from FD4DebugMenuNode
+0x52f23d0	FD4DebugMenuItem_52f23d0	derives from FD4DebugMenuNode
+0x52f2460	FD4DebugMenuItem_52f2460	derives from FD4DebugMenuNode
+0x52f27c0	FD4DebugMenuItem_52f27c0	derives from FD4DebugMenuNode
+0x52f2850	FD4DebugMenuItem_52f2850	derives from FD4DebugMenuNode
+0x52f28e0	FD4DebugMenuItem_52f28e0	derives from FD4DebugMenuNode
+0x52f2970	FD4DebugMenuItem_52f2970	derives from FD4DebugMenuNode
+0x52f2a00	FD4DebugMenuItem_52f2a00	derives from FD4DebugMenuNode
+0x52f2f10	FD4DebugMenuItem_52f2f10	derives from FD4DebugMenuNode
+0x52f34f0	FD4DebugMenuItem_52f34f0	derives from FD4DebugMenuNode
+0x52f3650	FD4DebugMenuItem_52f3650	derives from FD4DebugMenuNode
+0x52f3900	FD4DebugMenuItem_52f3900	derives from FD4DebugMenuNode
+0x52f3b40	FD4DebugMenuItem_52f3b40	derives from FD4DebugMenuNode
+0x52f5730	FD4DebugMenuItem_52f5730	derives from FD4DebugMenuNode
+0x52fc000	FD4DebugMenuItem_52fc000	derives from FD4DebugMenuNode
+0x52fc810	FD4DebugMenuItem_52fc810	derives from FD4DebugMenuNode
+0x52fe180	FD4DebugMenuItem_52fe180	derives from FD4DebugMenuNode
+0x52fe210	FD4DebugMenuItem_52fe210	derives from FD4DebugMenuNode
+0x52fe2a0	FD4DebugMenuItem_52fe2a0	derives from FD4DebugMenuNode
+0x5365620	FD4DebugMenuItem_5365620	derives from FD4DebugMenuNode
+0x53656d0	FD4DebugMenuItem_53656d0	derives from FD4DebugMenuNode
+0x53666e0	FD4DebugMenuItem_53666e0	derives from FD4DebugMenuNode
+0x5366770	FD4DebugMenuItem_5366770	derives from FD4DebugMenuNode
+0x53678f0	FD4DebugMenuItem_53678f0	derives from FD4DebugMenuNode
+0x536cb80	FD4DebugMenuItem_536cb80	derives from FD4DebugMenuNode
+0x536f170	FD4DebugMenuItem_536f170	derives from FD4DebugMenuNode
+0x536f200	FD4DebugMenuItem_536f200	derives from FD4DebugMenuNode
+0x536f3e0	FD4DebugMenuItem_536f3e0	derives from FD4DebugMenuNode
+0x538da20	FD4DebugMenuItem_538da20	derives from FD4DebugMenuNode
+0x53b02e0	FD4DebugMenuItem_53b02e0	derives from FD4DebugMenuNode
+0x52c7040	EzStateMachineImpl	vf6 runs transitions until none fires, entering and leaving states
+0x53304c0	SprjWorldStep	a two-slot table whose name spread to the world update steps it sits beside; the label means world update code
+0x52eb7a0	FXRenderMaterial	sets blend tables and draws effects from FX parameter curves; slot 32 copies the scene behind them
+0x535fe90	PpfxBridge	its initialiser creates the game side resources and calls ppfx::Initialize
+0x53251c0	EquipInventoryData_DebugPage	the code that writes this table titles a debug page with the name
+0x5325130	EquipGameData_DebugPage	the code that writes this table titles a debug page with the name
+0x5325890	GameData_DebugPage	the code that writes this table titles a debug page with the name
+0x532bb60	MenuManDbg	the code that writes this table titles a debug page with the name
+0x52e4ad0	LightScattering_DebugPage	the code that writes this table titles a debug page with the name
+0x52fb9d0	FD4LogCategoryTreeNode	the code that writes this table titles a debug page with the name
+0x531c880	SprjWorldBlockAi_DebugPage	the code that writes this table titles a debug page with the name
+0x53202e0	SprjObjActCtrl_DebugPage	the code that writes this table titles a debug page with the name
+0x532dd40	RagdollIns_DebugPage	the code that writes this table titles a debug page with the name
+0x52f3580	DebugMenuLayout	the code that writes this table titles a debug page with the name
+0x52e9480	GXSubsurfaceScatteringParam	constructor names g_SSSWidth and g_SSSStrength
+0x52e9520	GXTessellationParam	constructor names g_TessellationMode
+0x53b8c50	GXBloodParam	constructor names g_BloodAmount
+0x53b8dd0	GXSpecularParam	constructor names g_SpecularPower
+0x52e8130	GXColorGradingLutParam	constructor builds ColorGradingLut_ names
+0x52e8ba0	GXEnvMapParam	constructor builds EnvMap_ names
+0x5321ec0	MyBloodStainRequest	constructor titles itself
+0x5325cc0	EquipMagicData_DebugPage	constructor titles itself
+0x531b640	SprjAiSoundTargetManager_DebugPage	constructor titles itself
+0x53a08a0	SprjFD4ModelDispEntity	constructor titles itself
+0x53af8a0	DebugCamPad	constructor titles itself
+0x53274d0	WorldSound_DebugPage	constructor titles itself
+0x5327300	WorldBlockPoint_DebugPage	constructor titles itself
+0x53185b0	ChrInsAccessor	fifty slots read one character through slot 6: name, id, equipment state, AI id (seven read)
+0x53a02f0	ModelDrawInstance	holds the parts of a drawn model with their matrices; updates them only when a RendMan camera mask sees it
+0x5360f40	RendCam	constructor sets 1280x720, a 55 degree field of view and near and far planes; RendCam text uses it
+0x52f20a0	CbLinkItem	its constructor passes that name to the debug menu item base
+0x5360ed0	OcclusionNode	hierarchical occlusion culling: states follow GPU query results (sample count against a threshold), frustum tests and camera distance
+0x5361220	SceneDrawView	built by one 0x31c0-byte factory with a RendCam inside; holds what one view of the scene draws
+0x5317aa0	BinArchiveLoader
+0x5317d60	XmlArchiveLoader
+0x5317e70	XmlArchiveSaver
+0x52ef430	DebugDrawQueue	buffers debug primitives under a lock in one of two buffers; its line command replays into a coloured two-vertex draw and its text commands into FD4 font drawing
+0x53b6860	CG::DepthTarget	its slot 18 is the named DepthTarget release; same shared accessors as the render target
+0x53b6940	CG::RenderTarget	holds one surface per mip at +0x60; slot 19 is the named attachTexture
+0x53b6a20	CG::Texture2D	its slots 18 and 20 are the named TextureRegistry remove and Texture2D create
+0x52e4110	CG::VolumeRenderTarget	reads the volume description and releases one surface per depth at +0x60; sits beside the named create
+0x53b62c0	CG::Texture3DBase	parent of the volume render target; its slot 18 releases the views and resource
+0x52e41c0	CG::CubeRenderTarget	its constructor sits beside the named create and clears seven surface slots
+0x52e3ff0	SceImeDialogHost	wraps the system text-input dialog: loads its module, opens it, polls its status and result, aborts
+0x52b84b0	Ps4PadDevice	opens and closes the system pad, drives rumble, keyed by the PS4 user id
+0x52e3800	MoviePlayer	runs the Mv_AudioPlayThread thread and creates textures and shader views for the frames
+0x5366810	SprjPlaylogData	serialises play log records through FD4RepData, reached through the SprjPlaylogSystem singleton
+0x5300710	FaceGenData	its methods are called about 100 times from FaceGen code and raise archive errors with longjmp
+0x53a3a40	TextureProxyWithFallback	forwards to the texture at +0x10 while it is valid (interface slot 14), otherwise to the one at +0x18
+0x53a50e0	TextureProxyWithOverride	forwards to the texture at +0x18 when set, otherwise to the one at +0x10
+0x53af3b0	TextureProxyWithView	returns its own shader resource view at +0x18 when set, otherwise the inner texture's
+0x53a39a0	TextureProxy	forwards each texture interface call to the texture at +0x10
+0x535f3a0	CG::Buffer	CG::Device::createBuffer writes this table into the object it returns
+0x53b6240	CG::ResourceBase	loaded beside the buffer and texture tables by createBuffer, createTexture2D and createTexture3D
+0x535f3e0	CG::Texture2DResource	the table CG::Device::createTexture2D gives the object it returns
+0x535f400	CG::Texture3DResource	the table CG::Device::createTexture3D gives the object it returns
+0x53b6260	CG::ViewBase	loaded beside every view table by the four view creators
+0x535f420	CG::DepthStencilView	the table CG::Device::createDepthStencilView gives the object it returns
+0x535f440	CG::RenderTargetView	the table CG::Device::createRenderTargetView gives the object it returns
+0x535f460	CG::ShaderResourceView	the table CG::Device::createShaderResourceView gives the object it returns
+0x535f480	CG::UnorderedAccessView	the table CG::Device::createUnorderedAccessView gives the object it returns
+0x535f300	CG::ContextHeapBack	DeviceContext::init gives it to type-0 contexts (which record their thread); its slots call the GpuHeap functions that use the free list from its other end
+0x535f350	CG::ContextHeap	DeviceContext::init gives it to other contexts; its slots call GpuHeap allocate, free and freeAfterGpu
+0x535f3c0	CG::Texture1DResource	between Buffer and Texture2DResource in table and code order; the Gnm texture builder handles resource dimension 2 (Direct3D 11 TEXTURE1D) as a 1D array
+0x53b3ba0	DL::RuntimeClass	the base of every class object: each X::DLRuntimeClass destructor calls its destructor (2,874 callers), which empties the registry entries and their mutexes

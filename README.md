@@ -15,6 +15,17 @@ the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
 ---
 
+## ⚠️ New ALPHA Subproject: Marvel's Spider-Man (PS4 → Switch 2)
+
+> **Status: ALPHA / Work in Progress** — see [`marvel-spider-man-ps4/README.md`](marvel-spider-man-ps4/README.md) for full source code, architecture, build instructions, and developer handoff notes.
+>
+> - Static PS4 recompilation port (`CUSA11995`, v1.19) adapted from `bloodborne-ounce` + shadPS4 `bbgpu` on Switch 2 (`kaiHEN`).
+> - Hardware-verified `v30` reaches live playable Manhattan swinging at **15–18 FPS** (cutscenes 30 FPS, menus 40–49 FPS, saves & Continue working, zero crashes over 19 min). `v31` adds instant boot (`shader_precache = off`), hardware 2×2 VRS, and submit batching.
+> - **No copyrighted game files or binaries are included** — bring your own legally owned PS4 dump.
+
+---
+
+
 ## v1.2.0 (`BUILD_V46`) — what's new
 
 - **Optional AMD FSR 1.0 upscaling (EASU + RCAS)** on the Switch 2 GPU (Vulkan compute, `FP16` path with

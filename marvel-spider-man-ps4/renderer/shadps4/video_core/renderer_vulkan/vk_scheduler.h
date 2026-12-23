@@ -1,0 +1,1090 @@
+// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+#include <mutex>
+#include <algorithm>
+#include <thread>
+#include <queue>
+
+#include "bbport_toggles.h"
+#include "common/assert.h"
+#include "common/interval_set.h"
+#include "common/unique_function.h"
+#include "video_core/amdgpu/regs_color.h"
+#include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_backend/draw_state.h"
+#include "video_core/renderer_backend/pass.h"
+#include "video_core/renderer_vulkan/vk_breadcrumbs.h"
+#include "video_core/renderer_vulkan/vk_state.h"
+#include "video_core/renderer_vulkan/vk_stream_encoder.h"
+#include "video_core/renderer_vulkan/vk_resource_pool.h"
+#include "video_core/renderer_vulkan/vk_semaphore.h"
+
+namespace tracy {
+class VkCtxScope;
+}
+
+namespace Vulkan {
+
+class Instance;
+
+// The render adapter's pass and draw-state vocabulary (renderer_backend/pass.h).
+using VideoCore::Backend::RenderAttachment;
+using VideoCore::Backend::RenderState;
+
+struct SubmitInfo {
+    std::array<vk::Semaphore, 4> wait_semas;
+    std::array<u64, 4> wait_ticks;
+    std::array<vk::Semaphore, 4> signal_semas;
+    std::array<u64, 4> signal_ticks;
+    vk::Fence fence;
+    u32 num_wait_semas;
+    u32 num_signal_semas;
+    /// bbport: queue operations that go out right before the submission, in queue order (sparse
+    /// binds): with BB_ASYNC_SUBMIT the submission itself goes out later, on a recording thread.
+    std::vector<std::function<void()>> before_submit;
+
+    void AddWait(vk::Semaphore semaphore, u64 tick = 1) {
+        wait_semas[num_wait_semas] = semaphore;
+        wait_ticks[num_wait_semas++] = tick;
+    }
+
+    void AddSignal(vk::Semaphore semaphore, u64 tick = 1) {
+        signal_semas[num_signal_semas] = semaphore;
+        signal_ticks[num_signal_semas++] = tick;
+    }
+
+    void AddSignal(vk::Fence fence) {
+        this->fence = fence;
+    }
+};
+
+using Viewports = VideoCore::Backend::Viewports;
+using Scissors = VideoCore::Backend::Scissors;
+using ColorWriteMasks = VideoCore::Backend::ColorWriteMasks;
+using VideoCore::Backend::StencilOps;
+static_assert(VideoCore::Backend::MaxViewports == AmdGpu::NUM_VIEWPORTS &&
+              std::tuple_size_v<ColorWriteMasks> == AmdGpu::NUM_COLOR_BUFFERS);
+/// The draw state, recorded as Vulkan dynamic state.
+struct DynamicState : VideoCore::Backend::DrawState {
+
+    /// Commits the dynamic state to the provided command buffer (a null one only clears the
+    /// flags that committing clears).
+    void Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf);
+
+    /// bbport: passes each dirty state change to `emit` as a small command closure holding only
+    /// its own values (recording a copy of the whole state per draw was a hot spot), and clears
+    /// the flags it emitted. Flags whose test is disabled stay dirty, as in Commit.
+    template <typename Emit>
+    void CommitWith(bool depth_bounds_supported, bool color_write_mask_supported,
+                    bool feedback_loop_supported, Emit&& emit) {
+        using Face = vk::StencilFaceFlagBits;
+        if (dirty_state.viewports) {
+            dirty_state.viewports = false;
+            emit([v = viewports](vk::CommandBuffer c) { c.setViewportWithCount(ToVk(v)); });
+        }
+        if (dirty_state.scissors) {
+            dirty_state.scissors = false;
+            emit([v = scissors](vk::CommandBuffer c) { c.setScissorWithCount(ToVk(v)); });
+        }
+        if (dirty_state.depth_test_enabled) {
+            dirty_state.depth_test_enabled = false;
+            emit([v = depth_test_enabled](vk::CommandBuffer c) { c.setDepthTestEnable(v); });
+        }
+        if (dirty_state.depth_write_enabled) {
+            // Must be set in a command buffer even if depth test is disabled.
+            dirty_state.depth_write_enabled = false;
+            emit([v = depth_write_enabled](vk::CommandBuffer c) { c.setDepthWriteEnable(v); });
+        }
+        if (depth_test_enabled && dirty_state.depth_compare_op) {
+            dirty_state.depth_compare_op = false;
+            emit([v = depth_compare_op](vk::CommandBuffer c) { c.setDepthCompareOp(ToVk(v)); });
+        }
+        if (dirty_state.depth_bounds_test_enabled) {
+            dirty_state.depth_bounds_test_enabled = false;
+            if (depth_bounds_supported) {
+                emit([v = depth_bounds_test_enabled](vk::CommandBuffer c) {
+                    c.setDepthBoundsTestEnable(v);
+                });
+            }
+        }
+        if (depth_bounds_test_enabled && dirty_state.depth_bounds) {
+            dirty_state.depth_bounds = false;
+            if (depth_bounds_supported) {
+                emit([lo = depth_bounds_min, hi = depth_bounds_max](vk::CommandBuffer c) {
+                    c.setDepthBounds(lo, hi);
+                });
+            }
+        }
+        if (dirty_state.depth_bias_enabled) {
+            dirty_state.depth_bias_enabled = false;
+            emit([v = depth_bias_enabled](vk::CommandBuffer c) { c.setDepthBiasEnable(v); });
+        }
+        if (depth_bias_enabled && dirty_state.depth_bias) {
+            dirty_state.depth_bias = false;
+            emit([k = depth_bias_constant, clamp = depth_bias_clamp,
+                  slope = depth_bias_slope](vk::CommandBuffer c) { c.setDepthBias(k, clamp, slope); });
+        }
+        if (dirty_state.stencil_test_enabled) {
+            dirty_state.stencil_test_enabled = false;
+            emit([v = stencil_test_enabled](vk::CommandBuffer c) { c.setStencilTestEnable(v); });
+        }
+        if (stencil_test_enabled) {
+            const auto ops = [&](Face face, const StencilOps& o) {
+                emit([face, o](vk::CommandBuffer c) {
+                    c.setStencilOp(face, ToVk(o.fail_op), ToVk(o.pass_op), ToVk(o.depth_fail_op),
+                                  ToVk(o.compare_op));
+                });
+            };
+            if (dirty_state.stencil_front_ops && dirty_state.stencil_back_ops &&
+                stencil_front_ops == stencil_back_ops) {
+                ops(Face::eFrontAndBack, stencil_front_ops);
+            } else {
+                if (dirty_state.stencil_front_ops) {
+                    ops(Face::eFront, stencil_front_ops);
+                }
+                if (dirty_state.stencil_back_ops) {
+                    ops(Face::eBack, stencil_back_ops);
+                }
+            }
+            dirty_state.stencil_front_ops = dirty_state.stencil_back_ops = false;
+
+            const auto reference = [&](Face face, u32 v) {
+                emit([face, v](vk::CommandBuffer c) { c.setStencilReference(face, v); });
+            };
+            if (dirty_state.stencil_front_reference && dirty_state.stencil_back_reference &&
+                stencil_front_reference == stencil_back_reference) {
+                reference(Face::eFrontAndBack, stencil_front_reference);
+            } else {
+                if (dirty_state.stencil_front_reference) {
+                    reference(Face::eFront, stencil_front_reference);
+                }
+                if (dirty_state.stencil_back_reference) {
+                    reference(Face::eBack, stencil_back_reference);
+                }
+            }
+            dirty_state.stencil_front_reference = dirty_state.stencil_back_reference = false;
+
+            const auto write_mask = [&](Face face, u32 v) {
+                emit([face, v](vk::CommandBuffer c) { c.setStencilWriteMask(face, v); });
+            };
+            if (dirty_state.stencil_front_write_mask && dirty_state.stencil_back_write_mask &&
+                stencil_front_write_mask == stencil_back_write_mask) {
+                write_mask(Face::eFrontAndBack, stencil_front_write_mask);
+            } else {
+                if (dirty_state.stencil_front_write_mask) {
+                    write_mask(Face::eFront, stencil_front_write_mask);
+                }
+                if (dirty_state.stencil_back_write_mask) {
+                    write_mask(Face::eBack, stencil_back_write_mask);
+                }
+            }
+            dirty_state.stencil_front_write_mask = dirty_state.stencil_back_write_mask = false;
+
+            const auto compare_mask = [&](Face face, u32 v) {
+                emit([face, v](vk::CommandBuffer c) { c.setStencilCompareMask(face, v); });
+            };
+            if (dirty_state.stencil_front_compare_mask && dirty_state.stencil_back_compare_mask &&
+                stencil_front_compare_mask == stencil_back_compare_mask) {
+                compare_mask(Face::eFrontAndBack, stencil_front_compare_mask);
+            } else {
+                if (dirty_state.stencil_front_compare_mask) {
+                    compare_mask(Face::eFront, stencil_front_compare_mask);
+                }
+                if (dirty_state.stencil_back_compare_mask) {
+                    compare_mask(Face::eBack, stencil_back_compare_mask);
+                }
+            }
+            dirty_state.stencil_front_compare_mask = dirty_state.stencil_back_compare_mask = false;
+        }
+        if (dirty_state.primitive_restart_enable) {
+            dirty_state.primitive_restart_enable = false;
+            emit([v = primitive_restart_enable](vk::CommandBuffer c) {
+                c.setPrimitiveRestartEnable(v);
+            });
+        }
+        if (dirty_state.rasterizer_discard_enable) {
+            dirty_state.rasterizer_discard_enable = false;
+            emit([v = rasterizer_discard_enable](vk::CommandBuffer c) {
+                c.setRasterizerDiscardEnable(v);
+            });
+        }
+        if (dirty_state.cull_mode) {
+            dirty_state.cull_mode = false;
+            emit([v = cull_mode](vk::CommandBuffer c) { c.setCullMode(ToVk(v)); });
+        }
+        if (dirty_state.front_face) {
+            dirty_state.front_face = false;
+            emit([v = front_face](vk::CommandBuffer c) { c.setFrontFace(ToVk(v)); });
+        }
+        if (dirty_state.blend_constants) {
+            dirty_state.blend_constants = false;
+            emit([v = blend_constants](vk::CommandBuffer c) { c.setBlendConstants(v.data()); });
+        }
+        if (dirty_state.color_write_masks) {
+            dirty_state.color_write_masks = false;
+            if (color_write_mask_supported) {
+                emit([v = color_write_masks](vk::CommandBuffer c) { c.setColorWriteMaskEXT(0, ToVk(v)); });
+            }
+        }
+        if (dirty_state.line_width) {
+            dirty_state.line_width = false;
+            emit([v = line_width](vk::CommandBuffer c) { c.setLineWidth(v); });
+        }
+        if (dirty_state.feedback_loop_enabled && feedback_loop_supported) {
+            dirty_state.feedback_loop_enabled = false;
+            emit([v = feedback_loop_enabled](vk::CommandBuffer c) {
+                c.setAttachmentFeedbackLoopEnableEXT(v ? vk::ImageAspectFlagBits::eColor
+                                                       : vk::ImageAspectFlagBits::eNone);
+            });
+        }
+    }
+};
+
+using SubmitFunc = Common::UniqueFunction<void, SubmitInfo&>;
+
+/// bbport: the command buffer segments of one submission and their chunk counters (guarded by the
+/// scheduler's recorder_mutex). With BB_ASYNC_SUBMIT several are in flight: a submission goes
+/// out from a recording thread once its segments are recorded.
+struct SubmissionBatch {
+    static constexpr u32 MaxSegments = 64;
+    std::array<vk::CommandBuffer, MaxSegments> segments{}; ///< null until begun
+    std::array<u32, MaxSegments> handed{}, recorded{};
+    void Reset() {
+        segments.fill({});
+        handed.fill(0);
+        recorded.fill(0);
+    }
+};
+
+/// bbport: a block of deferred Vulkan commands. Commands are closures placed in
+/// fixed storage (no allocation per command) and run in order on the recording thread.
+class RecordChunk {
+public:
+    static constexpr size_t Capacity = 128 * 1024;
+
+    RecordChunk() : RecordChunk(Capacity) {}
+    /// bbport (v13): a chunk with room for capacity bytes (never below Capacity): a single
+    /// RecordData() larger than the default chunk gets an oversized chunk of its own.
+    explicit RecordChunk(size_t capacity);
+    ~RecordChunk();
+    RecordChunk(const RecordChunk&) = delete;
+    RecordChunk& operator=(const RecordChunk&) = delete;
+
+    [[nodiscard]] size_t GetCapacity() const noexcept {
+        return capacity;
+    }
+
+    /// Returns false (and leaves `func` untouched) when the chunk has no room.
+    template <typename Func>
+    bool Push(Func&& func) {
+        using Command = TypedCommand<std::decay_t<Func>>;
+        static_assert(sizeof(Command) <= Capacity, "recorded command is too large");
+        const size_t offset = (used + alignof(Command) - 1) & ~(alignof(Command) - 1);
+        if (offset + sizeof(Command) > capacity) {
+            return false;
+        }
+        auto* command = new (storage + offset) Command(std::forward<Func>(func));
+        if (last) {
+            last->next = command;
+        } else {
+            first = command;
+        }
+        last = command;
+        used = offset + sizeof(Command);
+        PrefetchAhead();
+        return true;
+    }
+
+    /// Raw storage in the chunk for a command's variable-length data; null when full.
+    void* Allocate(size_t bytes, size_t align) {
+        const size_t offset = (used + align - 1) & ~(align - 1);
+        if (offset + bytes > capacity) {
+            return nullptr;
+        }
+        used = offset + bytes;
+        PrefetchAhead();
+        return storage + offset;
+    }
+
+    void Execute(vk::CommandBuffer cmdbuf) {
+        for (CommandBase* command = first; command;) {
+            CommandBase* const next = command->next;
+            command->Execute(cmdbuf);
+            command->~CommandBase();
+            command = next;
+        }
+        first = last = nullptr;
+        used = 0;
+    }
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return first == nullptr;
+    }
+
+    /// bbport: the last command so far (an insertion point for PlaceAfter), or null.
+    [[nodiscard]] void* LastCommand() const noexcept {
+        return last;
+    }
+
+    /// bbport: constructs `func` in `room` (raw storage of this chunk, `left` bytes) and links it
+    /// after `prev` (null: first). Returns the command and the bytes used, or null when it does
+    /// not fit. Commands placed this way run in list order like the others.
+    template <typename Func>
+    void* PlaceAfter(void* prev, std::byte* room, size_t left, Func&& func, size_t* used_bytes) {
+        using Command = TypedCommand<std::decay_t<Func>>;
+        const uintptr_t at = (reinterpret_cast<uintptr_t>(room) + alignof(Command) - 1) &
+                             ~uintptr_t(alignof(Command) - 1);
+        const size_t skip = at - reinterpret_cast<uintptr_t>(room);
+        if (skip + sizeof(Command) > left) {
+            return nullptr;
+        }
+        auto* command = new (reinterpret_cast<void*>(at)) Command(std::forward<Func>(func));
+        auto* before = static_cast<CommandBase*>(prev);
+        if (before) {
+            command->next = before->next;
+            before->next = command;
+            if (last == before) {
+                last = command;
+            }
+        } else {
+            command->next = first;
+            first = command;
+            if (!last) {
+                last = command;
+            }
+        }
+        *used_bytes = skip + sizeof(Command);
+        return static_cast<CommandBase*>(command);
+    }
+
+    [[nodiscard]] size_t Size() const noexcept {
+        return used;
+    }
+
+    u32 segment = 0; ///< the command buffer segment the chunk is recorded into (Scheduler)
+    SubmissionBatch* batch = nullptr; ///< the submission it belongs to (Scheduler)
+    /// Ordered chunks: the command chunks of `segment` (and all of the segments before it)
+    /// that must be recorded before this chunk runs.
+    u32 after = 0;
+
+private:
+    /// The recording thread last read these cache lines: the first write to each has to take
+    /// it back from that core. Requesting ownership a few lines ahead overlaps those
+    /// transfers instead of stalling on each (RecordPrefetch).
+    void PrefetchAhead() const {
+        if (!BbToggle::Disabled(BbToggle::RecordPrefetch)) {
+            __builtin_prefetch(storage + used + 384, 1, 3);
+            __builtin_prefetch(storage + used + 448, 1, 3);
+        }
+    }
+
+    struct CommandBase {
+        virtual ~CommandBase() = default;
+        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
+        CommandBase* next{};
+    };
+    template <typename Func>
+    struct TypedCommand final : CommandBase {
+        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
+        explicit TypedCommand(const Func& func_) : func{func_} {}
+        void Execute(vk::CommandBuffer cmdbuf) override {
+            func(cmdbuf);
+        }
+        Func func;
+    };
+
+    std::byte* storage; ///< 64-byte aligned, capacity bytes
+    size_t capacity = Capacity;
+    size_t used = 0;
+    CommandBase* first{};
+    CommandBase* last{};
+};
+
+class Scheduler {
+public:
+    /// `threaded_recording`: Vulkan commands passed to Record() are recorded by a worker thread.
+    explicit Scheduler(const Instance& instance, bool threaded_recording = false);
+    ~Scheduler();
+
+    /// Sends the current execution context to the GPU
+    /// and increments the scheduler timeline semaphore.
+    void Flush(SubmitInfo& info);
+
+    /// Sends the current execution context to the GPU
+    /// and increments the scheduler timeline semaphore.
+    void Flush();
+
+    /// Sends the current execution context to the GPU and waits for it to complete.
+    void Finish();
+
+    /// bbport: waits for the GPU to complete the submissions before the current one, which is
+    /// not sent: for callers that keep recording into it (the upscaler between CommandBuffer()
+    /// and the end of its pass) and free resources only earlier submissions used.
+    void WaitSubmittedWork() {
+        const u64 tick = CurrentTick();
+        if (tick > 1) {
+            Wait(tick - 1);
+        }
+    }
+
+    /// Waits for the given tick to trigger on the GPU.
+    void Wait(u64 tick);
+
+    /// Attempts to execute operations whose tick the GPU has caught up with.
+    void PopPendingOperations();
+
+    /// Starts a new rendering scope with provided state.
+    void BeginRendering(const RenderState& new_state);
+
+    /// Ends current rendering scope.
+    [[gnu::noinline]] void EndRendering();
+    /// BB_PASS_BREAK_TRACE=1 (diagnostics): who ended a render pass that began again with the same
+    /// state (a break: its attachments stored and loaded again), every 5 s.
+    static void TracePassBreak(void* caller);
+
+    /// Sets a function to be called on every scheduler submission.
+    /// How passes and the runtime's transfers encode (vk_stream_encoder.h); set before any
+    /// recording.
+    void SetEncoder(const StreamEncoder& stream_encoder) noexcept {
+        encoder = &stream_encoder;
+    }
+    [[nodiscard]] const StreamEncoder& Encoder() const noexcept {
+        return *encoder;
+    }
+
+    void SetSubmitCallback(SubmitFunc&& on_submit) {
+        this->on_submit = std::move(on_submit);
+    }
+
+    /// Returns the current render state.
+    const RenderState& GetRenderState() const {
+        return render_state;
+    }
+
+    /// Returns the current pipeline dynamic state tracking.
+    DynamicState& GetDynamicState() {
+        return dynamic_state;
+    }
+
+    [[nodiscard]] const Instance& GetInstance() const noexcept {
+        return instance;
+    }
+
+    /// Returns the current command buffer for recording on the calling thread. With threaded
+    /// recording this first waits until all commands passed to Record() are recorded, then
+    /// records directly (Record() included, so callers may mix both) until the next
+    /// KickRecording() or submission.
+    [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        ProducerScope producer{*this, "CommandBuffer"};
+        if (!workers.empty() && !direct_mode) {
+            EnterDirectMode();
+            direct_recordings.fetch_add(1, std::memory_order_relaxed);
+            TraceDirectRecording(__builtin_return_address(0));
+        }
+        return current_cmdbuf;
+    }
+
+    /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
+    static void TraceDirectRecording(void* caller);
+
+    /// bbport: the recording side (current chunks, segments) is used by one thread at a time.
+    /// A second thread inside it at once — or HandOver() entered from inside Record*() on the
+    /// same thread (a fault handler) — is reported with both threads' names and this thread's
+    /// stack: a null record_chunk/ordered_chunk crashed HandOver and SmallGuestCopy.
+    class ProducerScope {
+    public:
+        ProducerScope(Scheduler& scheduler_, const char* where) noexcept : scheduler{scheduler_} {
+            if (ProducerCheck()) {
+                Enter(where);
+            }
+        }
+        ~ProducerScope() noexcept {
+            if (ProducerCheck()) {
+                Leave();
+            }
+        }
+        /// BB_PRODUCER_CHECK=1 (the launcher's crash diagnostics); off otherwise, the check
+        /// costs an atomic exchange per recorded command.
+        static bool ProducerCheck() noexcept {
+            static const bool enabled = [] {
+                const char* env = std::getenv("BB_PRODUCER_CHECK");
+                return env && env[0] == '1';
+            }();
+            return enabled;
+        }
+        ProducerScope(const ProducerScope&) = delete;
+        ProducerScope& operator=(const ProducerScope&) = delete;
+
+    private:
+        void Enter(const char* where) noexcept;
+        void Leave() noexcept;
+        Scheduler& scheduler;
+        const char* previous_where = nullptr;
+        bool outer = false;
+    };
+
+    /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
+    /// everything it uses (capture by value): it may run later on the recording thread.
+    template <typename Func>
+    void Record(Func&& func) {
+        ProducerScope producer{*this, "Record"};
+        if (workers.empty() || direct_mode) {
+            func(current_cmdbuf);
+            return;
+        }
+        if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+            EnterDirectMode();
+            func(current_cmdbuf);
+            return;
+        }
+        if (!CurrentChunk().Push(std::forward<Func>(func))) {
+            RetireChunk();
+            const bool pushed = CurrentChunk().Push(std::forward<Func>(func));
+            ASSERT(pushed);
+        }
+    }
+
+    /// bbport: Record() for a draw, dispatch or pass that runs shaders, between GPU breadcrumbs
+    /// (vk_breadcrumbs.h): on a GPU hang they say which one never finished.
+    template <typename Func>
+    void RecordCrumb(const Breadcrumbs::Crumb& crumb, Func&& func) {
+        if (!Breadcrumbs::Enabled()) {
+            Record(std::forward<Func>(func));
+            return;
+        }
+        const u32 id = Breadcrumbs::Note(crumb_stream, crumb);
+        Record([func = std::forward<Func>(func), stream = crumb_stream,
+                id](vk::CommandBuffer cmdbuf) mutable {
+            Breadcrumbs::Mark(cmdbuf, stream, id, false);
+            func(cmdbuf);
+            Breadcrumbs::Mark(cmdbuf, stream, id, true);
+        });
+    }
+
+    /// bbport: waits until the submission signalling `tick` is in the queue. Another thread's
+    /// submission waiting for the tick on the same queue must not go first (BB_ASYNC_SUBMIT
+    /// submits from the recording threads): the queue would wait for a later submission.
+    void WaitSubmitted(u64 tick) {
+        u64 submitted = submitted_tick.load(std::memory_order_acquire);
+        while (submitted < tick) {
+            submitted_tick.wait(submitted, std::memory_order_acquire);
+            submitted = submitted_tick.load(std::memory_order_acquire);
+        }
+    }
+
+    /// bbport: the breadcrumb stream of this scheduler, for passes recorded on CommandBuffer().
+    [[nodiscard]] u32 CrumbStream() const noexcept {
+        return crumb_stream;
+    }
+
+    /// True when Record() defers commands (and RecordData() copies into chunks).
+    [[nodiscard]] bool IsRecordingDeferred() const noexcept {
+        return !workers.empty() && !direct_mode &&
+               !BbToggle::Disabled(BbToggle::ThreadedRecording);
+    }
+
+    /// Makes room for `bytes` of RecordData() plus the command that uses them in the current
+    /// chunk: data and command must share a chunk, which is recycled once executed.
+    void ReserveRecordData(size_t bytes) {
+        if (!IsRecordingDeferred()) {
+            return;
+        }
+        // v13: a reservation larger than a default chunk used to trip this assertion
+        // (Spider-Man's first frames). Now the current chunk is retired and an oversized
+        // chunk takes its place instead.
+        const size_t need = bytes + 1024;
+        RecordChunk& current = CurrentChunk();
+        if (current.GetCapacity() - std::min(current.Size(), current.GetCapacity()) >= need) {
+            return;
+        }
+        if (need <= RecordChunk::Capacity) {
+            RetireChunk();
+            return;
+        }
+        UseOversizedChunk(need);
+    }
+
+    /// Copies `data` into recording storage that lives until the command that uses it has
+    /// been recorded (the same chunk). With threaded recording off, returns `data` itself.
+    template <typename T>
+    std::span<const T> RecordData(std::span<const T> data) {
+        ProducerScope producer{*this, "RecordData"};
+        if (!IsRecordingDeferred() || data.empty()) {
+            return data;
+        }
+        // Room for the data and the command that follows it, so both stay in one chunk.
+        const size_t bytes = data.size_bytes();
+        ReserveRecordData(bytes + alignof(T));
+        auto* dst = static_cast<T*>(CurrentChunk().Allocate(bytes, alignof(T)));
+        std::memcpy(dst, data.data(), bytes);
+        return {dst, data.size()};
+    }
+
+    /// Room for `count` objects of T in the current chunk, for the caller to fill (deferred
+    /// recording only); the command that uses them must follow before the next reservation.
+    template <typename T>
+    T* AllocateRecordData(size_t count) {
+        ProducerScope producer{*this, "AllocateRecordData"};
+        const size_t bytes = count * sizeof(T);
+        ReserveRecordData(bytes + alignof(T));
+        return static_cast<T*>(CurrentChunk().Allocate(bytes, alignof(T)));
+    }
+
+    /// Hands recorded commands to the recording threads. Called at points where no caller holds
+    /// the raw command buffer; small batches are kept. Without `force` (the end of a draw or
+    /// dispatch: nothing but the dynamic state and the render pass carries over to the next
+    /// command) a long enough segment is cut there, and the next one goes to another thread.
+    void KickRecording(bool force = false);
+
+    /// bbport: work that may not span command buffers or render pass instances (an occlusion
+    /// query, vk_occlusion.h). While one is set, Suspend is called before every boundary (a
+    /// render pass beginning or ending, a segment cut, a direct segment, a submission) and Resume
+    /// right after it; `inside_render_pass` tells where the commands they record go. Called on
+    /// the recording side, as Record.
+    using CarriedScope = VideoCore::Backend::CarriedScope;
+    void SetCarriedScope(CarriedScope* scope) {
+        carried_scope = scope;
+    }
+
+    /// Waits until every recorded command is in the command buffer.
+    void SyncRecording();
+
+    /// bbport: guest memory copies on the recording thread (small ones, RecordHostCopy) or the
+    /// copy threads (BbCopy::Async) must be done before the guest learns the GPU is past them
+    /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
+    /// submission that reads them. Waits for all.
+    void WaitHostCopies();
+
+    /// bbport: guest memory [address, address + size) a host copy issued now will read (the
+    /// source of a deferred upload or rename). WaitHostCopiesFor waits only for these.
+    void NoteHostCopySource(u64 address, u64 size);
+    /// Waits for the host copies when one of them may still read [address, address + size): a
+    /// write there (the command processor's WRITE_DATA/DMA) must not change what they copy.
+    /// Writes elsewhere do not wait (the hardware's command processor writes do not wait for
+    /// earlier draws either).
+    void WaitHostCopiesFor(u64 address, u64 size);
+    /// Thread-safe diagnostic snapshot; conservative at granule collisions. Does not
+    /// admit a CPU write or cover future copy registrations/queued draw reads.
+    bool HostCopiesPendingFor(u64 address, u64 size);
+
+    /// Runs `copy` on a recording thread in order with the commands, the other host copies and
+    /// the signals of SignalAfterHostCopies (the threads spin for work anyway, so small copies cost no wakeup);
+    /// WaitHostCopies() covers it.
+    template <typename Func>
+    void RecordHostCopy(Func&& copy) {
+        RecordOrdered([copy = std::forward<Func>(copy), this, seq = ++host_copies_issued] {
+            copy();
+            host_copies_done.store(seq, std::memory_order_release);
+        });
+    }
+
+    /// bbport: runs `signal` once the guest memory copies issued so far are done, without
+    /// waiting here: the recording thread reaches it after the copies queued before it and hands
+    /// it to the copy threads' completion (BbCopy::AfterCopies).
+    void SignalAfterHostCopies(std::function<void()> signal);
+
+    /// bbport: before a guest-visible write that is not deferred (WriteData, end-of-shader
+    /// fences, flip): waits until every signal handed to SignalAfterHostCopies ran, so that
+    /// the write cannot overtake an earlier fence. Otherwise the guest, seeing the later value,
+    /// may free memory the earlier fence then writes into (corrupted heap, guest fault).
+    void WaitDeferredSignals();
+
+    /// Whether a render pass with exactly this state is open.
+    /// bbport: a render pass instance is open in the command stream.
+    [[nodiscard]] bool IsRendering() const noexcept {
+        return is_rendering;
+    }
+
+    /// bbport: records `func` before the open render pass began (copies the pass's earlier draws
+    /// did not touch: no pass split, BB_HOIST_COPIES). False when it cannot be placed there (the
+    /// pass's first chunk went to a recording thread, no room, no deferred recording): the
+    /// caller records it the usual way.
+    template <typename Func>
+    bool RecordBeforePass(Func&& func) {
+        if (!pass_anchor.chunk || !is_rendering || !IsRecordingDeferred()) {
+            return false;
+        }
+        size_t used = 0;
+        void* node = pass_anchor.chunk->PlaceAfter(pass_anchor.prev, pass_anchor.room,
+                                                   pass_anchor.left, std::forward<Func>(func), &used);
+        if (!node) {
+            return false;
+        }
+        pass_anchor.prev = node;
+        pass_anchor.room += used;
+        pass_anchor.left -= used;
+        return true;
+    }
+
+    /// bbport: changes whenever the place RecordBeforePass records to changes (a new pass,
+    /// its chunk handed over): commands placed there before belong to an earlier one.
+    [[nodiscard]] u64 PassAnchorGeneration() const noexcept {
+        return pass_anchor_generation;
+    }
+
+    /// bbport BB_HOIST_COPIES (default on): RecordBeforePass is available.
+    static bool HoistCopies();
+
+    [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
+        return is_rendering && (render_state == state || ContinuesClearedPass(state));
+    }
+
+    /// Whether BeginRendering(state) would start a new render pass.
+    [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
+        return force_new_pass || !IsRenderingWith(state);
+    }
+
+    /// bbport BB_DEFER_CLEARS: a draw that loads the targets of the open pass, which cleared
+    /// them on load, continues that pass (the clear already happened) instead of starting one.
+    [[nodiscard]] bool ContinuesClearedPass(const RenderState& state) const {
+        static const bool on = [] {
+            const char* env = std::getenv("BB_DEFER_CLEARS");
+            return !env || env[0] != '0';
+        }();
+        return on && is_rendering && render_state.WithoutClears() == state &&
+               state.WithoutClears() == state;
+    }
+
+    /// bbport: the next BeginRendering starts a new render pass (a deferred clear taken as a
+    /// load action, Runtime::TakePendingClear).
+    void ForceNewPass() {
+        force_new_pass = true;
+    }
+
+    /// bbport BB_PASS_LABELS=1: the next render pass is recorded inside a debug label with this
+    /// name (GPU captures name each pass).
+    static bool PassLabels() {
+        static const bool enabled = [] {
+            const char* env = std::getenv("BB_PASS_LABELS");
+            return env && env[0] == '1';
+        }();
+        return enabled;
+    }
+    void SetPassLabel(std::string label) {
+        pass_label = std::move(label);
+    }
+
+    /// CommandBuffer() calls that waited for a recording thread (BB_FRAME_STATS).
+    static inline std::atomic<u64> direct_recordings{0};
+    /// Command buffer segments submitted (BB_FRAME_STATS: segments per submission).
+    static inline std::atomic<u64> recorded_segments{0};
+    static inline std::atomic<u64> recorded_submissions{0};
+
+    /// Returns the current command buffer tick.
+    [[nodiscard]] u64 CurrentTick() const noexcept {
+        return work_semaphore.CurrentTick();
+    }
+
+    /// Returns true when a tick has been triggered by the GPU.
+    [[nodiscard]] bool IsFree(u64 tick) noexcept {
+        if (work_semaphore.IsFree(tick)) {
+            return true;
+        }
+        work_semaphore.Refresh();
+        return work_semaphore.IsFree(tick);
+    }
+
+    /// Returns the scheduler timeline semaphore.
+    [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
+        return &work_semaphore;
+    }
+
+    /// Defers an operation until the gpu has reached the current cpu tick.
+    /// Will be run when submitting or calling PopPendingOperations.
+    void DeferOperation(Common::UniqueFunction<void>&& func) {
+        std::unique_lock lk(pending_ops_mutex);
+        pending_ops.emplace(std::move(func), CurrentTick());
+        num_pending_ops.fetch_add(1, std::memory_order_release);
+    }
+
+    /// bbport: as DeferOperation, but until the GPU is past the submission after the current
+    /// one. For resources the draw pipeline's stage B may still reference: it records draws
+    /// stage A prepared before the deferral, and those can land in the next submission.
+    /// bbport-switch: past BB_RELEASE_LAG (3) submissions after the current one, not 1: the
+    /// texture cache can replace many images at once (an Old Yharnam save's first frame faulted
+    /// the GPU), and stage B can land more than one submission later. Kept in a queue of their
+    /// own so operations deferred to the current tick never wait behind them.
+    void DeferOperationPastNext(Common::UniqueFunction<void>&& func) {
+        std::unique_lock lk(pending_ops_mutex);
+        release_ops.emplace(std::move(func), CurrentTick() + ReleaseLag());
+        num_pending_ops.fetch_add(1, std::memory_order_release);
+    }
+    static u64 ReleaseLag() {
+        static const u64 lag = [] {
+            const char* env = std::getenv("BB_RELEASE_LAG");
+            const u64 value = env ? std::strtoull(env, nullptr, 10) : 3;
+            return value < 1 ? u64{1} : value;
+        }();
+        return lag;
+    }
+
+    /// Defers an operation until the gpu has reached the current cpu tick.
+    /// Runs as soon as possible in another thread.
+    void DeferPriorityOperation(Common::UniqueFunction<void>&& func) {
+        {
+            std::unique_lock lk(priority_pending_ops_mutex);
+            priority_pending_ops.emplace(std::move(func), CurrentTick());
+        }
+        priority_pending_ops_cv.notify_one();
+    }
+
+    static std::mutex submit_mutex;
+
+private:
+    static constexpr u32 MaxSegments = SubmissionBatch::MaxSegments;
+
+    /// A recording thread. It owns a command pool (worker 0: the scheduler's) and records the
+    /// segments i with i % workers.size() == its index.
+    struct Worker {
+        CommandPool* pool{};
+        std::unique_ptr<CommandPool> own_pool;
+        std::deque<std::unique_ptr<RecordChunk>> queue; ///< guarded by recorder_mutex
+        std::atomic<size_t> queued{0};                  ///< queue.size() for lock-free polling
+        bool busy = false;     ///< running a chunk (guarded by recorder_mutex)
+        bool sleeping = false; ///< waiting on cv (guarded by recorder_mutex)
+        std::condition_variable_any cv;
+        std::jthread thread;
+    };
+
+    void AllocateWorkerCommandBuffers();
+    SubmissionBatch* AcquireBatch();
+    /// BB_ASYNC_SUBMIT: hands the submission to the recording threads (it goes out once its
+    /// segments are recorded) instead of waiting for them here.
+    void SubmitAsync(SubmitInfo& info);
+
+    std::unique_ptr<RecordChunk> AcquireChunk();
+    /// AcquireChunk() with recorder_mutex already held (HandOver takes its chunks under the lock
+    /// it hands over with).
+    std::unique_ptr<RecordChunk> TakeFreeChunk();
+    // bbport v27: RecordChunk backpressure (vk_scheduler.cpp).
+    std::unique_ptr<RecordChunk> TakeFreeChunkLocked(std::unique_lock<std::mutex>& lk);
+    std::unique_ptr<RecordChunk> WaitForRecycledChunk(std::unique_lock<std::mutex>& lk);
+    [[nodiscard]] size_t ChunksWithWorkers() const;
+    size_t HandOverRetiredLocked();
+    /// bbport (v13): retires the current chunk and makes an empty chunk of at least
+    /// need bytes (an oversized one when need exceeds the default capacity) current.
+    void UseOversizedChunk(size_t need);
+
+    /// Moves the full current chunk aside; a new one takes its place (swapped in: never null).
+    void RetireChunk() {
+        ProducerScope producer{*this, "RetireChunk"};
+        auto full = AcquireChunk();
+        record_chunk.swap(full);
+        if (full) {
+            segment_bytes += full->Size();
+            full_chunks.push_back(std::move(full));
+        }
+    }
+
+    /// The current chunks, never null: replacements are swapped in, so a fault handler that
+    /// records on this thread while one is replaced still finds one; a null one (a build without
+    /// that, issue #100: a read of RecordChunk::Capacity at address 0x20000) is replaced here.
+    RecordChunk& CurrentChunk() {
+        if (!record_chunk) [[unlikely]] {
+            record_chunk = AcquireChunk();
+        }
+        return *record_chunk;
+    }
+    RecordChunk& OrderedChunk() {
+        if (!ordered_chunk) [[unlikely]] {
+            ordered_chunk = AcquireChunk();
+        }
+        return *ordered_chunk;
+    }
+
+    /// Waits for the recording threads, then records on this thread into the current segment's
+    /// command buffer until the next KickRecording(). bbport: with BB_ASYNC_SUBMIT, into a
+    /// segment of its own instead, without waiting (direct_segment).
+    void EnterDirectMode();
+
+    /// Ends the direct segment (this thread's command buffer); the next commands go to a new
+    /// segment of the recording threads.
+    void LeaveDirectSegment();
+
+    /// Whether ordered tasks run on the calling thread right away: no recording threads, or
+    /// direct mode after waiting for them (not a direct segment: earlier tasks may be queued).
+    [[nodiscard]] bool OrderedInline() const noexcept {
+        return workers.empty() || (direct_mode && !direct_segment);
+    }
+
+    /// Cuts the command stream after the current segment when it is long enough.
+    void MaybeSplit();
+
+    /// Hands the current segment's chunks and the ordered chunks to the recording threads.
+    void HandOver();
+
+    /// Runs `func()` on a recording thread, in order with the other ordered tasks (guest memory
+    /// copies and the fence signals after them) and after every command recorded before it, in
+    /// all segments: the guest sees its fences no earlier than in 0.2. Fences signalled ahead of
+    /// the queued recording coincided with frequent guest heap corruption (guest offset
+    /// 0x263b8e7: 3 of 4 soak runs instead of none).
+    template <typename Func>
+    void RecordOrdered(Func&& func) {
+        ProducerScope producer{*this, "RecordOrdered"};
+        if (OrderedInline()) {
+            func();
+            return;
+        }
+        if (BbToggle::Disabled(BbToggle::ThreadedRecording)) {
+            EnterDirectMode();
+            func();
+            return;
+        }
+        auto command = [func = std::forward<Func>(func)](vk::CommandBuffer) mutable { func(); };
+        if (!OrderedChunk().Push(std::move(command))) {
+            auto full = AcquireChunk();
+            ordered_chunk.swap(full);
+            ordered_full.push_back(std::move(full));
+            const bool pushed = OrderedChunk().Push(std::move(command));
+            ASSERT(pushed);
+        }
+    }
+
+    [[nodiscard]] bool RecordingIdle() const; ///< with recorder_mutex held
+
+    /// Whether the oldest ordered chunk may run: the commands handed over before it are
+    /// recorded (with recorder_mutex held).
+    [[nodiscard]] bool OrderedReady() const;
+
+    void RecorderThread(std::stop_token stoken, u32 index);
+
+    void SubmitExecution(SubmitInfo& info);
+
+    void PriorityPendingOpsThread(std::stop_token stoken);
+
+private:
+    const Instance& instance;
+    u32 crumb_stream = 0; ///< bbport: GPU breadcrumbs (vk_breadcrumbs.h)
+    Semaphore work_semaphore;
+    CommandPool command_pool;
+    DynamicState dynamic_state;
+    SubmitFunc on_submit{};
+    vk::CommandBuffer current_cmdbuf;
+    std::condition_variable_any event_cv;
+    struct PendingOp {
+        Common::UniqueFunction<void> callback;
+        u64 gpu_tick;
+    };
+    std::queue<PendingOp> pending_ops;
+    std::queue<PendingOp> release_ops; ///< bbport-switch: DeferOperationPastNext's
+    std::recursive_mutex pending_ops_mutex;
+    u32 pending_polls = 0; // bbport
+    std::atomic<u32> num_pending_ops{0}; ///< bbport: pending_ops.size(), checked without the lock
+    std::queue<PendingOp> priority_pending_ops;
+    std::mutex priority_pending_ops_mutex;
+    std::condition_variable_any priority_pending_ops_cv;
+    std::jthread priority_pending_ops_thread;
+    RenderState render_state;
+    bool is_rendering = false;
+    std::string pass_label;  ///< BB_PASS_LABELS: name of the next render pass
+    bool pass_label_open = false;
+    /// bbport BB_PASS_BREAKS=1: who ended the last render pass, and its state. A pass started again
+    /// with the same state was split there (tile-based GPUs store and reload its attachments).
+    void* last_end_caller = nullptr;
+    std::array<void*, 2> last_end_callers{};
+    RenderState last_ended_state;
+    bool last_end_valid = false;
+    static void NotePassBreak(void* caller, std::array<void*, 2> above);
+    // bbport: threaded recording. Commands go into chunks of the current segment; segments are
+    // recorded in parallel, each into its own command buffer, and a submission runs their
+    // command buffers in order. Guest memory copies and fence signals go into ordered chunks,
+    // which one recording thread at a time runs in order, each once the commands handed over
+    // before it are recorded.
+    std::vector<std::unique_ptr<Worker>> workers; ///< empty: recording on the calling thread
+    /// The current submission's segments and the chunks of each handed to the recording threads
+    /// and recorded (guarded by recorder_mutex); with BB_ASYNC_SUBMIT earlier ones may still be
+    /// in flight (free_batches: those submitted).
+    SubmissionBatch* batch = nullptr;
+    std::vector<std::unique_ptr<SubmissionBatch>> all_batches;
+    std::vector<SubmissionBatch*> free_batches; ///< guarded by recorder_mutex
+    bool async_submit = false; ///< BB_ASYNC_SUBMIT (default on)
+    std::atomic<u64> submitted_tick{0}; ///< the last tick handed to the queue (WaitSubmitted)
+    u32 current_segment = 0;
+    std::atomic<u32> active_worker{0}; ///< the worker of current_segment (it spins for work)
+    size_t segment_bytes = 0;          ///< closures of the current segment handed over or retired
+    size_t split_bytes = 0;            ///< segment length at which the stream is cut
+    bool force_new_pass = false;       ///< bbport: ForceNewPass
+    bool resume_rendering = false;     ///< a cut closed the render pass with render_state
+    void* pass_end_caller = nullptr;   ///< BB_PASS_BREAK_TRACE: who ended the last render pass
+    std::unique_ptr<RecordChunk> record_chunk;
+    std::vector<std::unique_ptr<RecordChunk>> full_chunks;
+    /// bbport: where commands go to run before the open render pass (RecordBeforePass): room
+    /// reserved in the chunk that holds its begin, valid until that chunk is handed over.
+    struct PassAnchor {
+        RecordChunk* chunk = nullptr;
+        void* prev = nullptr;
+        std::byte* room = nullptr;
+        size_t left = 0;
+    } pass_anchor;
+    static constexpr size_t PassAnchorRoom = 4096;
+    u64 pass_anchor_generation = 0;
+    std::unique_ptr<RecordChunk> ordered_chunk;
+    std::vector<std::unique_ptr<RecordChunk>> ordered_full;
+    std::mutex recorder_mutex;
+    std::condition_variable_any recorder_idle_cv;
+    /// threads waiting on recorder_idle_cv (guarded by recorder_mutex). The recording
+    /// threads broadcast on it only when this is not zero: every chunk did before, a
+    /// condition-variable broadcast with nobody waiting most of the time.
+    u32 idle_waiters = 0;
+    std::deque<std::unique_ptr<RecordChunk>> ordered_queue; ///< guarded by recorder_mutex
+    std::atomic<size_t> ordered_queued{0};
+    bool ordered_running = false; ///< a thread runs ordered chunks (guarded by recorder_mutex)
+    std::vector<std::unique_ptr<RecordChunk>> free_chunks;
+    bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
+    /// bbport: direct_mode in a segment of its own (direct_pool), the recording threads going on
+    /// with the segments before it.
+    bool direct_segment = false;
+    CarriedScope* carried_scope = nullptr;
+    const StreamEncoder* encoder = &VulkanStreamEncoder();
+    void CarrySuspend(bool inside_render_pass) {
+        if (carried_scope) {
+            carried_scope->Suspend(inside_render_pass);
+        }
+    }
+    void CarryResume(bool inside_render_pass) {
+        if (carried_scope) {
+            carried_scope->Resume(inside_render_pass);
+        }
+    }
+    std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
+    u64 host_copies_issued = 0;
+    std::atomic<u64> host_copies_done{0};
+    /// Host copy sources by 64 KiB granule in a direct-mapped table: a slot is pending while its
+    /// note is newer than the last completed WaitHostCopies; a slot two granules share is a
+    /// wildcard (any granule mapping there counts as pending).
+    struct HostCopySlot {
+        u64 granule = 0;
+        u64 seq = 0;
+    };
+    static constexpr u32 HostCopySlots = 4096;
+    static constexpr u64 HostCopyWildcard = ~u64(0);
+    std::mutex host_copy_sources_mutex;
+    std::array<HostCopySlot, HostCopySlots> host_copy_slots{};
+    u64 host_copy_source_seq = 0;
+    u64 host_copy_sources_done = 0;  ///< notes up to this one are copied
+    u64 host_copy_big_seq = 0;       ///< last note too large for the table (counts as everywhere)
+    std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
+    std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
+    std::atomic<const char*> producer_where{nullptr}; ///< and where
+    std::shared_ptr<std::atomic<u64>> deferred_signals_done =
+        std::make_shared<std::atomic<u64>>(0);
+    tracy::VkCtxScope* profiler_scope{};
+};
+
+} // namespace Vulkan
