@@ -232,7 +232,7 @@ bool BackendDevice::BuildGraphicsPipeline(const Backend::GraphicsPipelineDesc& d
     if (instance.IsDynamicColorWriteMaskSupported()) {
         dynamic_states.push_back(vk::DynamicState::eColorWriteMaskEXT);
     }
-    if (instance.IsFragmentShadingRateActive()) {
+    if (instance.IsFragmentShadingRateSupported()) {
         dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
     }
     if (dynamic_vertex_input) {

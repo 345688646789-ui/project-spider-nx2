@@ -193,6 +193,10 @@ static void bb_v20_memory_telemetry(void)
             rt >> 20, rf >> 20, rl >> 20, hf >> 20);
 }
 extern void bb_switch_host_thread_report(void) __attribute__((weak));  // bridge
+extern void bb_switch_file_io_report(void) __attribute__((weak));      // file
+static _Atomic uint64_t v35_main_wait_calls, v35_main_wait_ticks;
+static _Atomic uint64_t v36_rt_host_calls, v36_rt_host_ticks;
+static _Thread_local int v36_is_rt = -1;
 
 static void host_profile_add(uintptr_t target, uint64_t ticks)
 {
@@ -278,6 +282,21 @@ static void memory_report(void)
     bb_v20_memory_telemetry();
     if (guest_walk && bb_switch_guest_memory_report) bb_switch_guest_memory_report();
     if (bb_switch_host_thread_report) bb_switch_host_thread_report();
+    if (bb_switch_file_io_report) bb_switch_file_io_report();
+    {
+        const uint64_t wc = atomic_exchange_explicit(&v35_main_wait_calls, 0, memory_order_relaxed);
+        const uint64_t wt = atomic_exchange_explicit(&v35_main_wait_ticks, 0, memory_order_relaxed);
+        const uint64_t rc = atomic_exchange_explicit(&v36_rt_host_calls, 0, memory_order_relaxed);
+        const uint64_t rt = atomic_exchange_explicit(&v36_rt_host_ticks, 0, memory_order_relaxed);
+        if (wc || rc) {
+            const double freq = (double)armGetSystemTickFreq();
+            const double wms = (double)wt * 1000.0 / freq;
+            const double rms = (double)rt * 1000.0 / freq;
+            fprintf(stderr, "v36 LOAD (10s): main_wait %llu calls, %.1f ms (avg %.1f ms) | rt_host %llu calls, %.1f ms\n",
+                    (unsigned long long)wc, wms, wc ? (wms / (double)wc) : 0.0,
+                    (unsigned long long)rc, rms);
+        }
+    }
 }
 
 static void sample_thread_cpu(void)
@@ -337,7 +356,7 @@ static void *enter(uintptr_t target,uintptr_t rip,uintptr_t sp)
         if (__builtin_expect(hitch_slot < 0, 0)) {
             const char *label = bbcpu_get_thread_label();
             if (strcmp(label, "unnamed"))
-                hitch_slot = !strcmp(label, "main") ? 0 : !strcmp(label, "GXRenderThread") ? 1 : 2;
+                hitch_slot = !strcmp(label, "main") ? 0 : (!strcmp(label, "GXRenderThread") || !strcmp(label, "Render Thread")) ? 1 : 2;
         }
         if (hitch_slot == 0 || hitch_slot == 1)
             atomic_store_explicit(&hitch_host[hitch_slot], target, memory_order_relaxed);
@@ -381,7 +400,17 @@ static void leave(void *first)
         const uint64_t spent = (armGetSystemTick() - host_start) * HOST_TIMED_EVERY;
         host_ticks += spent;
         host_profile_add(host_target, spent);
-        if (wait_timed) wait_add(spent), wait_timed = 0;
+        if (wait_timed) {
+            wait_add(spent);
+            atomic_fetch_add_explicit(&v35_main_wait_calls, HOST_TIMED_EVERY, memory_order_relaxed);
+            atomic_fetch_add_explicit(&v35_main_wait_ticks, spent, memory_order_relaxed);
+            wait_timed = 0;
+        }
+        if (v36_is_rt < 0) v36_is_rt = (strcmp(bbcpu_get_thread_label(), "Render Thread") == 0);
+        if (v36_is_rt) {
+            atomic_fetch_add_explicit(&v36_rt_host_calls, HOST_TIMED_EVERY, memory_order_relaxed);
+            atomic_fetch_add_explicit(&v36_rt_host_ticks, spent, memory_order_relaxed);
+        }
     }
     if (first) {
         Import *im = first;
@@ -397,7 +426,7 @@ static void leave(void *first)
 // thread's guest rip (the function the generated code last called into, or the return address
 // in its caller after the call). Costs the game nothing. Every 10 s:
 // "SAMPLE <thread>: N samples: +offset percent ..." (offsets in the eboot; mapped offline).
-static const char *const sample_names[] = {"FMOD mixer thread", "main", "GXRenderThread",
+static const char *const sample_names[] = {"FMOD mixer thread", "main", "Render Thread", "GXRenderThread",
                                            "Core.Res.PostProcessor_0", "Core.Res.PostProcessor_2",
                                            "FD4JobWorker:0", "HavokWorkerThread", "GXWorker", "CSChrThread0"};
 enum { SAMPLE_THREADS = sizeof(sample_names) / sizeof(sample_names[0]), SAMPLE_SLOTS = 8192 };

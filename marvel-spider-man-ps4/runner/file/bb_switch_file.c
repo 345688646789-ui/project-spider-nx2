@@ -25,6 +25,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #define MAX_FILES 1024
 #define MAX_GUEST_PATH 4096
@@ -56,6 +59,11 @@ typedef struct {
     int host;
     Listing *dir;
     size_t position;
+    int refs;
+    int closing;
+    int track_pos;
+    off_t guest_pos;
+    off_t host_pos;
 #ifdef __SWITCH__
     char *save_temp;
     unsigned char save_slot, dirty, write_failed;
@@ -66,6 +74,74 @@ typedef struct {
 static BbSwitchFile *active;
 static FileSlot slots[MAX_FILES];
 static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t slot_locks[MAX_FILES];
+static pthread_once_t slot_locks_once = PTHREAD_ONCE_INIT;
+
+// v36: lightweight periodic IO counters (reported every 10 s via crash_report.c, zero per-call logging).
+static _Atomic uint64_t v35_pread_calls, v35_pread_bytes, v35_pread_ticks;
+static _Atomic uint64_t v35_read_calls, v35_read_bytes, v36_read_ticks;
+
+void bb_switch_file_io_report(void)
+{
+    const uint64_t pc = atomic_exchange_explicit(&v35_pread_calls, 0, memory_order_relaxed);
+    const uint64_t pb = atomic_exchange_explicit(&v35_pread_bytes, 0, memory_order_relaxed);
+    const uint64_t pt = atomic_exchange_explicit(&v35_pread_ticks, 0, memory_order_relaxed);
+    const uint64_t rc = atomic_exchange_explicit(&v35_read_calls, 0, memory_order_relaxed);
+    const uint64_t rb = atomic_exchange_explicit(&v35_read_bytes, 0, memory_order_relaxed);
+    const uint64_t rt = atomic_exchange_explicit(&v36_read_ticks, 0, memory_order_relaxed);
+    if (!pc && !rc) return;
+#ifdef __SWITCH__
+    const double freq = (double)armGetSystemTickFreq();
+    const double pms = (double)pt * 1000.0 / freq;
+    const double rms = (double)rt * 1000.0 / freq;
+#else
+    const double pms = 0.0, rms = 0.0;
+#endif
+    const double avg_kib = rc ? ((double)rb / (double)rc / 1024.0) : 0.0;
+    fprintf(stderr, "v36 IO (10s): pread %llu calls, %.2f MiB, %.1f ms | read %llu calls, %.2f MiB, %.1f ms (avg %.1f KiB)\n",
+            (unsigned long long)pc, (double)pb / (1024.0 * 1024.0), pms,
+            (unsigned long long)rc, (double)rb / (1024.0 * 1024.0), rms, avg_kib);
+}
+
+static void init_slot_locks(void)
+{
+    for (int i = 0; i < MAX_FILES; ++i)
+        pthread_mutex_init(&slot_locks[i], NULL);
+}
+
+static FileSlot *slot_acquire_io(int fd, int *out_host, int *out_track)
+{
+    pthread_once(&slot_locks_once, init_slot_locks);
+    pthread_mutex_lock(&file_lock);
+    FileSlot *slot = (fd >= 3 && fd < MAX_FILES && slots[fd].used) ? &slots[fd] : NULL;
+    if (!slot || slot->host < 0) {
+        pthread_mutex_unlock(&file_lock);
+        return NULL;
+    }
+    slot->refs++;
+    *out_host = slot->host;
+    *out_track = slot->track_pos;
+    pthread_mutex_unlock(&file_lock);
+    pthread_mutex_lock(&slot_locks[fd]);
+    return slot;
+}
+
+static void free_listing(Listing *listing);
+
+static void slot_release_io(int fd, FileSlot *slot)
+{
+    pthread_mutex_unlock(&slot_locks[fd]);
+    pthread_mutex_lock(&file_lock);
+    if (--slot->refs == 0 && slot->closing) {
+        FileSlot copy = *slot;
+        memset(slot, 0, sizeof(*slot));
+        pthread_mutex_unlock(&file_lock);
+        if (copy.host >= 0) close(copy.host);
+        free_listing(copy.dir);
+        return;
+    }
+    pthread_mutex_unlock(&file_lock);
+}
 #ifdef __SWITCH__
 static int save_translate(const char *, char *, size_t);
 static void save_reset(void);
@@ -486,7 +562,7 @@ static int guest_path_error(const char *path)
 
 static int free_descriptor(void)
 {
-    for (int i = 3; i < MAX_FILES; ++i) if (!slots[i].used) return i;
+    for (int i = 3; i < MAX_FILES; ++i) if (!slots[i].used && slots[i].refs == 0) return i;
     return -1;
 }
 
@@ -547,9 +623,13 @@ static int64_t do_open(const char *guest, int flags, int mode)
         if (alias >= 0) result = alias;
     }
     static _Atomic unsigned opens, failures;
-    if (guest && strncmp(guest, "/savedata", 9)) {
+    static int log_opens = -1;
+    if (log_opens < 0) {
+        const char *e = getenv("BB_LOG_FILE_OPEN");
+        log_opens = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (log_opens && guest && strncmp(guest, "/savedata", 9)) {
         const int show = result < 0 ? atomic_fetch_add(&failures, 1) < 500 : atomic_fetch_add(&opens, 1) < 3000;
-        // And which come from a mod.
         const char *host = result >= 0 && result < MAX_FILES ? slots[result].path : "";
         const int from_mod = *mods_prefix && !strncmp(host, mods_prefix, strlen(mods_prefix));
         if (show)
@@ -613,6 +693,11 @@ static int64_t do_open_inner(const char *guest, int flags, int mode)
         slot->host = host;
         slot->dir = listing;
         slot->position = 0;
+        slot->refs = 0;
+        slot->closing = 0;
+        slot->track_pos = (!cache && !listing && host >= 0) ? 1 : 0;
+        slot->guest_pos = 0;
+        slot->host_pos = 0;
         strcpy(slot->path, path);
     }
     pthread_mutex_unlock(&file_lock);
@@ -641,6 +726,12 @@ static int64_t do_close(int fd)
         return -error;
     }
 #endif
+    if (slot->refs > 0) {
+        slot->used = 0;
+        slot->closing = 1;
+        pthread_mutex_unlock(&file_lock);
+        return 0;
+    }
     FileSlot copy = *slot;
     memset(slot, 0, sizeof(*slot));
     pthread_mutex_unlock(&file_lock);
@@ -655,14 +746,45 @@ static int64_t do_read(int fd, void *buffer, uint64_t size)
     if (active->guest_size && ((size && !save_span(buffer, size)))) return -EFAULT;
 #endif
     if ((!buffer && size) || size > (uint64_t)PTRDIFF_MAX) return -EINVAL;
-    pthread_mutex_lock(&file_lock);
-    FileSlot *slot = get_slot(fd);
-    const int host = slot ? slot->host : fd >= 0 && fd < 3 ? fd : -1;
-    if (host < 0) { pthread_mutex_unlock(&file_lock); return -EBADF; }
-    ssize_t count = read(host, buffer, (size_t)size);
-    const int err = count < 0 ? errno : 0;
-    pthread_mutex_unlock(&file_lock);
-    if (count < 0) return -err;
+    if (fd >= 0 && fd < 3) {
+        ssize_t count = read(fd, buffer, (size_t)size);
+        if (count < 0) return -errno;
+        written(buffer, (size_t)count);
+        return count;
+    }
+    int host = -1, track = 0;
+    FileSlot *slot = slot_acquire_io(fd, &host, &track);
+    if (!slot) return -EBADF;
+#ifdef __SWITCH__
+    const uint64_t t0 = armGetSystemTick();
+#endif
+    int err = 0;
+    ssize_t count = -1;
+    if (track) {
+        if (slot->host_pos != slot->guest_pos) {
+            if (lseek(host, slot->guest_pos, SEEK_SET) < 0) {
+                err = errno;
+                slot->host_pos = -1;
+            } else {
+                slot->host_pos = slot->guest_pos;
+            }
+        }
+        if (!err) {
+            count = read(host, buffer, (size_t)size);
+            if (count < 0) { err = errno; slot->host_pos = -1; }
+            else { slot->guest_pos += count; slot->host_pos = slot->guest_pos; }
+        }
+    } else {
+        count = read(host, buffer, (size_t)size);
+        if (count < 0) err = errno;
+    }
+    slot_release_io(fd, slot);
+    if (err) return -err;
+    atomic_fetch_add_explicit(&v35_read_calls, 1, memory_order_relaxed);
+    if (count > 0) atomic_fetch_add_explicit(&v35_read_bytes, (uint64_t)count, memory_order_relaxed);
+#ifdef __SWITCH__
+    atomic_fetch_add_explicit(&v36_read_ticks, armGetSystemTick() - t0, memory_order_relaxed);
+#endif
     written(buffer, (size_t)count);
     return count;
 }
@@ -674,23 +796,49 @@ static int64_t do_pread(int fd, void *buffer, uint64_t size, int64_t offset)
 #endif
     if ((!buffer && size) || size > (uint64_t)PTRDIFF_MAX ||
         offset < 0) return -EINVAL;
-    pthread_mutex_lock(&file_lock);
-    FileSlot *slot = get_slot(fd);
-    if (!slot || slot->host < 0) {
-        pthread_mutex_unlock(&file_lock); return -EBADF;
+    int host = -1, track = 0;
+    FileSlot *slot = slot_acquire_io(fd, &host, &track);
+    if (!slot) return -EBADF;
+#ifdef __SWITCH__
+    const uint64_t t0 = armGetSystemTick();
+#endif
+    int err = 0;
+    ssize_t count = -1;
+    if (track) {
+        // v34: per-fd lock + tracked host offset -> concurrent archive reads across fds
+        // and 0-1 lseek calls instead of 3 lseeks under a global mutex.
+        if (slot->host_pos != (off_t)offset) {
+            if (lseek(host, (off_t)offset, SEEK_SET) < 0) {
+                err = errno;
+                slot->host_pos = -1;
+            } else {
+                slot->host_pos = (off_t)offset;
+            }
+        }
+        if (!err) {
+            count = read(host, buffer, (size_t)size);
+            if (count < 0) { err = errno; slot->host_pos = -1; }
+            else { slot->host_pos = (off_t)offset + count; }
+        }
+    } else {
+        off_t original = lseek(host, 0, SEEK_CUR);
+        if (original < 0) {
+            err = errno;
+        } else if (lseek(host, (off_t)offset, SEEK_SET) < 0) {
+            err = errno;
+        } else {
+            count = read(host, buffer, (size_t)size);
+            err = count < 0 ? errno : 0;
+            if (lseek(host, original, SEEK_SET) < 0 && !err) err = errno;
+        }
     }
-    // Switch newlib may not implement pread. Serialize seek/read/restore to
-    // preserve the descriptor offset, matching pread's observable contract.
-    off_t original = lseek(slot->host, 0, SEEK_CUR);
-    if (original < 0) { int err = errno; pthread_mutex_unlock(&file_lock); return -err; }
-    if (lseek(slot->host, (off_t)offset, SEEK_SET) < 0) {
-        int err = errno; pthread_mutex_unlock(&file_lock); return -err;
-    }
-    ssize_t count = read(slot->host, buffer, (size_t)size);
-    int err = count < 0 ? errno : 0;
-    if (lseek(slot->host, original, SEEK_SET) < 0 && !err) err = errno;
-    pthread_mutex_unlock(&file_lock);
+    slot_release_io(fd, slot);
+#ifdef __SWITCH__
+    atomic_fetch_add_explicit(&v35_pread_ticks, armGetSystemTick() - t0, memory_order_relaxed);
+#endif
     if (err) return -err;
+    atomic_fetch_add_explicit(&v35_pread_calls, 1, memory_order_relaxed);
+    if (count > 0) atomic_fetch_add_explicit(&v35_pread_bytes, (uint64_t)count, memory_order_relaxed);
     written(buffer, (size_t)count);
     return count;
 }
@@ -701,16 +849,30 @@ static int64_t do_lseek(int fd, int64_t offset, int whence)
     pthread_mutex_lock(&file_lock);
     FileSlot *slot = get_slot(fd);
     if (!slot) { pthread_mutex_unlock(&file_lock); return -EBADF; }
-    int64_t result;
     if (slot->dir) {
+        int64_t result;
         if (whence != SEEK_SET || offset < 0) result = -EINVAL;
         else { slot->position = (size_t)offset; result = offset; }
-    } else {
-        off_t next = lseek(slot->host, (off_t)offset, whence);
-        result = next < 0 ? -errno : (int64_t)next;
+        pthread_mutex_unlock(&file_lock);
+        return result;
     }
     pthread_mutex_unlock(&file_lock);
-    return result;
+    int host = -1, track = 0;
+    slot = slot_acquire_io(fd, &host, &track);
+    if (!slot) return -EBADF;
+    off_t next;
+    if (track && whence == SEEK_CUR) {
+        next = lseek(host, slot->guest_pos + (off_t)offset, SEEK_SET);
+    } else {
+        next = lseek(host, (off_t)offset, whence);
+    }
+    int err = next < 0 ? errno : 0;
+    if (track) {
+        if (next >= 0) { slot->guest_pos = next; slot->host_pos = next; }
+        else { slot->host_pos = -1; }
+    }
+    slot_release_io(fd, slot);
+    return next < 0 ? -err : (int64_t)next;
 }
 
 static void convert_stat(const struct stat *st, GuestStat *out)
@@ -735,17 +897,26 @@ static int64_t do_fstat(int fd, void *out)
     if (active->guest_size && (!save_span(out, sizeof(GuestStat)))) return -EFAULT;
 #endif
     if (!out) return -EFAULT;
-    pthread_mutex_lock(&file_lock);
-    FileSlot *slot = get_slot(fd);
-    if (!slot && (fd < 0 || fd >= 3)) {
-        pthread_mutex_unlock(&file_lock); return -EBADF;
-    }
     struct stat st;
-    const int failure = !slot ? fstat(fd, &st) :
-                         slot->host >= 0 ? fstat(slot->host, &st) :
-                         stat(slot->path, &st);
-    const int err = failure ? errno : 0;
-    pthread_mutex_unlock(&file_lock);
+    int err = 0;
+    if (fd >= 0 && fd < 3) {
+        if (fstat(fd, &st)) err = errno;
+    } else {
+        int host = -1, track = 0;
+        FileSlot *slot = slot_acquire_io(fd, &host, &track);
+        if (slot) {
+            if (fstat(host, &st)) err = errno;
+            slot_release_io(fd, slot);
+        } else {
+            pthread_mutex_lock(&file_lock);
+            FileSlot *dslot = get_slot(fd);
+            if (!dslot) { pthread_mutex_unlock(&file_lock); return -EBADF; }
+            char spath[sizeof(dslot->path)];
+            memcpy(spath, dslot->path, sizeof(spath));
+            pthread_mutex_unlock(&file_lock);
+            if (stat(spath, &st)) err = errno;
+        }
+    }
     if (err) return -err;
     GuestStat value;
     convert_stat(&st, &value);

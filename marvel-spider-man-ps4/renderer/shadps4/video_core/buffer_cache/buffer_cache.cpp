@@ -1192,7 +1192,8 @@ struct BufferStats {
 /// 256 MiB regions; 1 MiB inside the hot 0x104xxxxxxx window (the engine's frame data).
 BufferStats& Stats();
 void NoteHotUse(VAddr address, u32 size) {
-    if ((address >> 28) != 0x104) {
+    const u64 region_hi = address >> 28;
+    if (region_hi != 0x104 && region_hi != 0x4cb && region_hi != 0x4cc) {
         return;
     }
     auto& st = Stats();

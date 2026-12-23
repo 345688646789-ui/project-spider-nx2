@@ -58,6 +58,18 @@ __attribute__((weak)) void bb_switch_loading_finished(void);
 }
 
 namespace Vulkan {
+static std::atomic<bool> g_fsr1_enabled{false};
+} // namespace Vulkan
+
+extern "C" void bb_switch_renderer_set_fsr1(int enable) {
+    const bool next = enable != 0;
+    const bool prev = Vulkan::g_fsr1_enabled.exchange(next, std::memory_order_relaxed);
+    if (next != prev) {
+        std::fprintf(stderr, "v33: overlay FSR 1.0 -> %s\n", next ? "on" : "off");
+    }
+}
+
+namespace Vulkan {
 
 bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
@@ -381,6 +393,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
 
     fsr_settings.enable = EmulatorSettings.IsFsrEnabled();
     fsr_settings.use_rcas = EmulatorSettings.IsRcasEnabled();
+    g_fsr1_enabled.store(fsr_settings.enable, std::memory_order_relaxed);
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
@@ -603,8 +616,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     const bool crumbs = Breadcrumbs::Enabled();
     const u32 fsr_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter FSR"}) : 0;
     const u32 pp_crumb = crumbs ? Breadcrumbs::Note(stream, {.name = "presenter post process"}) : 0;
+    auto fsr_live = fsr_settings;
+    fsr_live.enable = g_fsr1_enabled.load(std::memory_order_relaxed);
     draw_scheduler.Record([this, frame, image_view, image_size, frame_subresources, stream,
-                           fsr_crumb, pp_crumb, fsr = fsr_settings,
+                           fsr_crumb, pp_crumb, fsr = fsr_live,
                            pp = pp_settings](vk::CommandBuffer cmdbuf) {
         // Frames of different submissions may be recorded on two threads at once.
         std::scoped_lock lock{passes_mutex};

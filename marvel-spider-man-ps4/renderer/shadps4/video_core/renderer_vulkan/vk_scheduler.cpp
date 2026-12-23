@@ -278,7 +278,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         // A segment of ~64 KiB of closures is ~60 draws: a frame of ~700 draws gives each
         // thread several segments, and the render passes a cut reopens stay few.
         const char* segment_kb = std::getenv("BB_VK_SEGMENT_KB");
-        split_bytes = size_t(segment_kb ? std::max(1, std::atoi(segment_kb)) : 64) * 1024;
+        split_bytes = size_t(segment_kb ? std::max(1, std::atoi(segment_kb)) : 128) * 1024;
         const u32 count = RecordingThreadCount();
         for (u32 i = 0; i < count; ++i) {
             auto worker = std::make_unique<Worker>();
@@ -346,10 +346,10 @@ void Scheduler::NotePassBreak(void* caller, std::array<void*, 2> above) {
     static std::mutex mutex;
     static std::unordered_map<void*, u64> callers;
     static std::unordered_map<void*, std::unordered_map<void*, u64>> above_callers;
-    ++above_callers[caller][above[0]];
     static auto last_report = std::chrono::steady_clock::now();
     static u64 total = 0;
     std::scoped_lock lk{mutex};
+    ++above_callers[caller][above[0]];
     ++callers[caller];
     ++total;
     const auto now = std::chrono::steady_clock::now();
@@ -366,8 +366,9 @@ void Scheduler::NotePassBreak(void* caller, std::array<void*, 2> above) {
     for (size_t i = 0; i < std::min<size_t>(top.size(), 12); ++i) {
         Dl_info info{};
         dladdr(top[i].second, &info);
-        std::printf("  %7.1f/s %s+0x%lx (%s)\n", top[i].first / seconds,
-                    info.dli_fname ? std::strrchr(info.dli_fname, '/') + 1 : "?",
+        const char* slash = info.dli_fname ? std::strrchr(info.dli_fname, '/') : nullptr;
+        const char* fname = slash ? slash + 1 : (info.dli_fname ? info.dli_fname : "?");
+        std::printf("  %7.1f/s %s+0x%lx (%s)\n", top[i].first / seconds, fname,
                     static_cast<unsigned long>(reinterpret_cast<uintptr_t>(top[i].second) -
                                                reinterpret_cast<uintptr_t>(info.dli_fbase)),
                     info.dli_sname ? info.dli_sname : "?");
@@ -550,17 +551,23 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
-    const bool use_vrs = instance.IsFragmentShadingRateActive();
+    const bool use_vrs = instance.IsFragmentShadingRateSupported();
     vk::Extent2D vrs_rate{1, 1};
-    if (use_vrs && render_state.num_color_attachments > 0 && render_state.width >= 640 &&
-        render_state.height >= 360 && (!instance.IsVrsDepthOnly() || db.has_depth)) {
-        vrs_rate = instance.GetVrsRate();
-        static std::atomic<u64> vrs_coarse_passes{0};
-        if (vrs_coarse_passes.fetch_add(1, std::memory_order_relaxed) == 99) {
-            LOG_INFO(Render_Vulkan,
-                     "v31: VRS {}x{} active on 100+ color passes (sample: {}x{}, {} color, depth={})",
-                     vrs_rate.width, vrs_rate.height, render_state.width, render_state.height,
-                     render_state.num_color_attachments, db.has_depth);
+    if (use_vrs) {
+        const u32 packed = GetRuntimeVrsPacked();
+        const u32 rw = (packed >> 8) & 0xffu;
+        const u32 rh = packed & 0xffu;
+        if ((rw > 1 || rh > 1) && render_state.num_color_attachments > 0 &&
+            render_state.width >= 640 && render_state.height >= 360 &&
+            (!instance.IsVrsDepthOnly() || db.has_depth)) {
+            vrs_rate = vk::Extent2D{rw, rh};
+            static std::atomic<u64> vrs_coarse_passes{0};
+            if (vrs_coarse_passes.fetch_add(1, std::memory_order_relaxed) == 99) {
+                LOG_INFO(Render_Vulkan,
+                         "v32: VRS {}x{} active on 100+ color passes (sample: {}x{}, {} color, depth={})",
+                         vrs_rate.width, vrs_rate.height, render_state.width, render_state.height,
+                         render_state.num_color_attachments, db.has_depth);
+            }
         }
     }
     static constexpr std::array<vk::FragmentShadingRateCombinerOpKHR, 2> kVrsKeepOps = {

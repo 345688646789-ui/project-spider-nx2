@@ -14,3 +14,4 @@ typedef struct {
 void bb_gpu_memory_pin(void *context);
 void bb_gpu_memory_unpin(void *context);
 void *bb_gpu_memory_map(void *context, uintptr_t address, size_t bytes, unsigned access);
+void *bb_gpu_memory_map_allow_wo(void *context, uintptr_t address, size_t bytes, unsigned access);

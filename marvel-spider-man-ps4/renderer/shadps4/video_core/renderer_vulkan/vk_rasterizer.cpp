@@ -573,12 +573,35 @@ void Rasterizer::SubmitForSignals() {
     SubmitForSignalsNow();
 }
 
+namespace {
+std::atomic<u64>& RuntimeHonestFlushUs() {
+    static std::atomic<u64> value{[] {
+        const char* env = std::getenv("BB_HONEST_FLUSH_US");
+        if (env && env[0]) {
+            const long long v = std::strtoll(env, nullptr, 10);
+            if (v >= 0) {
+                return static_cast<u64>(v);
+            }
+        }
+        return u64(2000);
+    }()};
+    return value;
+}
+} // namespace
+
+extern "C" void bb_switch_renderer_set_flush_us(unsigned long long us) {
+    const u64 clamped = us > 50000ull ? 50000ull : static_cast<u64>(us);
+    const u64 prev = RuntimeHonestFlushUs().exchange(clamped, std::memory_order_relaxed);
+    if (prev != clamped) {
+        std::fprintf(stderr, "v32: overlay FLUSH -> %llu us\n",
+                     static_cast<unsigned long long>(clamped));
+    }
+}
+
 void Rasterizer::SubmitForSignalsNow() {
     PublishSignals(); // the end of a guest submission
-    static const auto interval = std::chrono::microseconds([] {
-        const char* env = std::getenv("BB_HONEST_FLUSH_US");
-        return env ? std::strtoll(env, nullptr, 10) : 5000ll;
-    }());
+    const auto interval =
+        std::chrono::microseconds(RuntimeHonestFlushUs().load(std::memory_order_relaxed));
     if (!HasUnsubmittedSignals()) {
         return;
     }
@@ -2208,6 +2231,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 first_vertex = rect_triangles || fixed_quad ? 0 : vertex_offset;
     const u32 first_instance = instance_offset;
     const auto* ps_info = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (ps_info && Breadcrumbs::ShouldSkipPs(ps_info->pgm_hash)) {
+        Breadcrumbs::NoteSkippedPs();
+        ResetBindings(false);
+        return;
+    }
     const Breadcrumbs::Crumb crumb{
         .kind = is_indexed ? Breadcrumbs::Kind::DrawIndexed : Breadcrumbs::Kind::Draw,
         .hash = {vs_info.pgm_hash, ps_info ? ps_info->pgm_hash : 0},
@@ -2383,6 +2411,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const u64 counts_offset = count_address != 0 ? count_offset : 0;
     const auto* vs_crumb = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
     const auto* ps_crumb = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    if (ps_crumb && Breadcrumbs::ShouldSkipPs(ps_crumb->pgm_hash)) {
+        Breadcrumbs::NoteSkippedPs();
+        ResetBindings(false);
+        return;
+    }
     const Breadcrumbs::Crumb crumb{
         .kind = Breadcrumbs::Kind::DrawIndirect,
         .hash = {vs_crumb ? vs_crumb->pgm_hash : 0, ps_crumb ? ps_crumb->pgm_hash : 0},

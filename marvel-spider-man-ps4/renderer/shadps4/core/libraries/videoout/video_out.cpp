@@ -156,11 +156,8 @@ s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
 }
 
 s32 PS4_SYSV_ABI sceVideoOutIsFlipPending(s32 handle) {
-    LOG_TRACE(Lib_VideoOut, "called");
     auto* port = driver->GetPort(handle);
-    std::unique_lock lock{port->port_mutex};
-    s32 pending = port->flip_status.flip_pending_num;
-    return pending;
+    return port->flip_pending_atomic.load(std::memory_order_relaxed);
 }
 
 s32 PS4_SYSV_ABI sceVideoOutSubmitFlip(s32 handle, s32 bufferIndex, s32 flipMode, s64 flipArg) {

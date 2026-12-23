@@ -103,7 +103,14 @@ __attribute__((constructor(101))) static void region_reserve(void)
     enum { REGION_MIN_HEAP_LEAVE_MIB = 640 };
     // v25: 1920 MiB first choice (v20-v24 took 1792): the 128 MiB freed from guest flexible
     // (192 -> 64 MiB) all go to the region; 2048 and up stay out so the regular heap keeps its size.
-    static const unsigned sizes_mib[] = {1920, 1792, 1536, 1024};
+    // v33: 2048 MiB first choice (still leaves ~735 MiB > 640 MiB for regular heap) to give
+    // NVK 8 extra 16 MiB segments and stop big allocations spilling into/fragmenting regular heap.
+    // v35: 1920 MiB first choice (leaves ~863 MiB for regular heap so Mesa NVK/Rust NAK
+    // shader compilation never starves small allocations; v33/v34's 2048 MiB starved it at 735 MiB).
+    // v36: 2048 MiB first choice (leaves ~735 MiB > 640 MiB for regular heap) to absorb
+    // Manhattan's 2069-2133 MiB live big allocations without spilling 131 large blocks into
+    // regular heap; v35's region_small_last_resort() now protects Rust/NAK <1 MiB allocs.
+    static const unsigned sizes_mib[] = {2048, 1920, 1792, 1536, 1024};
     const size_t free_mib = (size_t)(heapGetFreeSize() >> 20);
     for (unsigned k = 0; k < sizeof(sizes_mib) / sizeof(sizes_mib[0]); ++k) {
         if (free_mib <= (size_t)sizes_mib[k] + REGION_MIN_HEAP_LEAVE_MIB) continue;
@@ -160,6 +167,22 @@ static void *region_last_resort(size_t n, size_t align)
     return p;
 }
 
+// v35: small (<1 MiB) allocation last resort when the regular heap is full AND the region's
+// short runs are exhausted. Never refuse a 64-byte Rust/NAK allocation while long-run room exists
+// in the region (refusing it triggers an immediate Rust abort()).
+static size_t region_small_reserve_bypassed;
+static void *region_small_last_resort(size_t n, size_t align)
+{
+    void *p = region_take_ex(n, align, 1);
+    if (p) {
+        const size_t k = __atomic_add_fetch(&region_small_reserve_bypassed, 1, __ATOMIC_RELAXED);
+        if (k <= 8)
+            fprintf(stderr, "v35: big-alloc small last resort: %zu B from %lx after heap+short-runs refused it"
+                            " (reserve bypassed, %zu so far)\n", n, CALLER, k);
+    }
+    return p;
+}
+
 static int region_owns(const void *p) { return p && bb_region_owns(&region, p); }
 
 static size_t region_usable(const void *p)
@@ -194,6 +217,7 @@ static void *alloc_any(size_t n, size_t align)
     if (!p && n >= REGION_MIN) p = region_last_resort(n, align);
     if (!p && n < REGION_MIN) {
         p = region_take(n, align);
+        if (!p) p = region_small_last_resort(n, align);
         if (p) ++region_fallbacks;
     }
     big_clean(p, n);
@@ -233,18 +257,32 @@ void bb_host_memory_stats(unsigned long long *, unsigned long long *, unsigned l
 extern void bb_switch_ps4mem_flex_usage(uint64_t *, uint64_t *, uint64_t *) __attribute__((weak));
 extern void bb_guest_low_usage(size_t *, size_t *) __attribute__((weak));
 
-// Every failed allocation is logged (the first 32) with its size, caller and the heap's free space; for
-// operator new the caller is the code that called new.
+// v35: log first 32 failures unconditionally; after 32, ALWAYS log small (<=4096 B) failures
+// immediately (they can trigger Rust abort()) and rate-limit larger failures (powers of 2 or >=5s).
 static _Thread_local uintptr_t new_caller;
-static _Atomic unsigned fail_count;
+static _Atomic unsigned fail_count, fail_suppressed;
+static _Atomic uint64_t fail_last_large_tick;
 static void note_fail(void *p, size_t n, uintptr_t caller)
 {
     if (p || !n || big_busy) return;
-    if (atomic_fetch_add(&fail_count, 1) >= 32) return;
+    const unsigned k = atomic_fetch_add(&fail_count, 1) + 1;
+    unsigned suppressed = 0;
+    if (k > 32 && n > 4096) {
+        const uint64_t now = armGetSystemTick();
+        const uint64_t prev = atomic_load_explicit(&fail_last_large_tick, memory_order_relaxed);
+        const int is_pow2 = (k & (k - 1)) == 0;
+        const int timed = (now - prev) >= (5ull * armGetSystemTickFreq());
+        if (!is_pow2 && !timed) {
+            atomic_fetch_add_explicit(&fail_suppressed, 1, memory_order_relaxed);
+            return;
+        }
+        atomic_store_explicit(&fail_last_large_tick, now, memory_order_relaxed);
+        suppressed = atomic_exchange_explicit(&fail_suppressed, 0, memory_order_relaxed);
+    }
     big_busy = 1;
-    fprintf(stderr, "Out of host memory: %zu bytes (%zu MiB) failed from %p, host heap %llu MiB "
+    fprintf(stderr, "Out of host memory (#%u, +%u suppressed): %zu bytes (%zu MiB) failed from %p, host heap %llu MiB "
             "free of %llu, live allocations of 1 MiB or more: %zu MiB\n",
-            n, n >> 20, (void *)(new_caller ? new_caller : caller),
+            k, suppressed, n, n >> 20, (void *)(new_caller ? new_caller : caller),
             (unsigned long long)(bb_host_heap_free() >> 20),
             (unsigned long long)(heapGetTotalSize() >> 20), atomic_load(&big_live) >> 20);
     {
@@ -290,6 +328,7 @@ void *__wrap_calloc(size_t n, size_t m)
             if (!p && total >= REGION_MIN && (p = region_last_resort(total, 16))) memset(p, 0, total);
             if (!p && total > 0 && total < REGION_MIN) {
                 p = region_take(total, 16);
+                if (!p) p = region_small_last_resort(total, 16);
                 if (p) {
                     memset(p, 0, total);
                     ++region_fallbacks;
@@ -328,7 +367,7 @@ void *__wrap_realloc(void *old, size_t n)
         if (!p) {
             const size_t have = malloc_usable_size(old);
             p = region_take(n, 16);
-            if (!p) p = region_last_resort(n, 16);
+            if (!p) p = (n >= REGION_MIN) ? region_last_resort(n, 16) : region_small_last_resort(n, 16);
             if (p) {
                 memcpy(p, old, have < n ? have : n);
                 __real_free(old);

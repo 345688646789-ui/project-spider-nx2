@@ -19,13 +19,17 @@ void bb_gpu_memory_unpin(void *context)
     if (!--pin_depth) bb_ps4mem_gpu_unpin(memory->ps4mem);
 }
 
-void *bb_gpu_memory_map(void *context, uintptr_t address, size_t bytes, unsigned access)
+static void *gpu_memory_map_impl(void *context, uintptr_t address, size_t bytes,
+                                 unsigned access, int allow_wo_read)
 {
     BbSwitchGpuMemory *m = context;
     if (!m || !address || !bytes || bytes > UINTPTR_MAX - address ||
         !access || (access & ~3u)) return NULL;
-    if (!bb_guest_low_contains(m->space, address, bytes))
-        return bb_ps4mem_gpu_span_pinned(m->ps4mem, address, bytes, access);
+    if (!bb_guest_low_contains(m->space, address, bytes)) {
+        return allow_wo_read
+            ? bb_ps4mem_span_pinned_allow_wo(m->ps4mem, address, bytes, access)
+            : bb_ps4mem_gpu_span_pinned(m->ps4mem, address, bytes, access);
+    }
     if (m->boot && address >= m->image && address - m->image < m->boot->size) {
         uint64_t offset = address - m->image;
         for (size_t i = 0; i < m->boot->load_count; ++i) {
@@ -39,6 +43,16 @@ void *bb_gpu_memory_map(void *context, uintptr_t address, size_t bytes, unsigned
         return NULL;
     }
     return (void *)address;
+}
+
+void *bb_gpu_memory_map(void *context, uintptr_t address, size_t bytes, unsigned access)
+{
+    return gpu_memory_map_impl(context, address, bytes, access, 0);
+}
+
+void *bb_gpu_memory_map_allow_wo(void *context, uintptr_t address, size_t bytes, unsigned access)
+{
+    return gpu_memory_map_impl(context, address, bytes, access, 1);
 }
 
 static uintptr_t copy_base;

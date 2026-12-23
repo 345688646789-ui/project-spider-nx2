@@ -5,7 +5,9 @@ static int ajm_span(const void *address, uint64_t bytes, int write)
 {
     if (!bytes) return 1;
     if (!ajm_mapping_pinned) bb_gpu_memory_pin(guest_memory);
-    int ok = bb_gpu_memory_map(guest_memory, (uintptr_t)address, bytes, write ? 2 : 1) != NULL;
+    int ok = (write
+        ? bb_gpu_memory_map(guest_memory, (uintptr_t)address, bytes, 2)
+        : bb_gpu_memory_map_allow_wo(guest_memory, (uintptr_t)address, bytes, 1)) != NULL;
     if (!ajm_mapping_pinned) bb_gpu_memory_unpin(guest_memory);
     return ok;
 }
@@ -139,7 +141,7 @@ static ABI int32_t checked_ajm_batch_start(uint32_t id, unsigned char *guest, ui
             if (ajm_invalid_logged < 10) {
                 ajm_invalid_logged++;
                 fprintf(stderr,
-                        "v31: sceAjmBatchStartBuffer INVALID_PARAMETER (#%u): id=%u guest=%p(size=%u ok=%d) out=%p(ok=%d) err=%p(ok=%d)\n",
+                        "v32: sceAjmBatchStartBuffer INVALID_PARAMETER (#%u): id=%u guest=%p(size=%u ok=%d) out=%p(ok=%d) err=%p(ok=%d)\n",
                         ajm_invalid_logged, id, (void *)guest, size, ok_guest, out, ok_out, error, ok_err);
             }
             return ERR_INVALID_PARAMETER;
@@ -175,7 +177,24 @@ static ABI int32_t checked_ajm_batch_start(uint32_t id, unsigned char *guest, ui
 done:
     (free)(copy);
     if (detail.error_code && error) memcpy(error, &detail, sizeof(detail));
-    if (!rc) memcpy(out, &result, sizeof(result));
+    if (!rc) {
+        memcpy(out, &result, sizeof(result));
+        static unsigned ajm_ok_logged = 0;
+        if (ajm_ok_logged < 5) {
+            ajm_ok_logged++;
+            fprintf(stderr,
+                    "v32: sceAjmBatchStartBuffer OK (#%u): id=%u guest=%p(size=%u) batch_id=%u\n",
+                    ajm_ok_logged, id, (void *)guest, size, result);
+        }
+    } else {
+        static unsigned ajm_err_logged = 0;
+        if (ajm_err_logged < 5) {
+            ajm_err_logged++;
+            fprintf(stderr,
+                    "v32: sceAjmBatchStartBuffer rc=0x%08x (#%u): id=%u guest=%p(size=%u) detail=0x%08x\n",
+                    (unsigned)rc, ajm_err_logged, id, (void *)guest, size, (unsigned)detail.error_code);
+        }
+    }
     return rc;
 }
 

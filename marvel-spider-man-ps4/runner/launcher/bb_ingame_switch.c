@@ -44,6 +44,9 @@ void bb_launcher_extend(BbLauncher *menu, int offline) __attribute__((weak)); //
 // What changes at once (weak: a build without one changes it at the next start only).
 void bb_switch_perf_overlay_set_items(const char *items) __attribute__((weak));
 void bb_switch_perf_overlay_set_shaders(int on) __attribute__((weak)); // the renderer
+void bb_switch_renderer_set_vrs(const char *mode) __attribute__((weak));
+void bb_switch_renderer_set_flush_us(unsigned long long us) __attribute__((weak));
+void bb_switch_renderer_set_fsr1(int on) __attribute__((weak));
 void bb_ingame_set_trophy_popups(int on) __attribute__((weak));               // main.c
 int bb_frame_rate_unlocked(void);                                              // boot/bb_frame_rate.c
 int bb_frame_rate_set_live(const char *fps);
@@ -228,6 +231,23 @@ static void apply_live(void)
         strcpy(value, "on"); // on unless off or 0
         bb_config_get(settings_path, "shader_overlay", value, sizeof(value));
         bb_switch_perf_overlay_set_shaders(strcasecmp(value, "off") != 0 && strcmp(value, "0") != 0);
+    }
+    if (bb_switch_renderer_set_vrs) {
+        strcpy(value, "off");
+        bb_config_get(settings_path, "vrs_mode", value, sizeof(value));
+        bb_switch_renderer_set_vrs(value);
+    }
+    if (bb_switch_renderer_set_flush_us) {
+        strcpy(value, "2000");
+        bb_config_get(settings_path, "honest_flush_us", value, sizeof(value));
+        unsigned long long us = strtoull(value, NULL, 10);
+        if (us < 100 || us > 50000) us = 2000;
+        bb_switch_renderer_set_flush_us(us);
+    }
+    if (bb_switch_renderer_set_fsr1) {
+        strcpy(value, "off");
+        bb_config_get(settings_path, "fsr1_mode", value, sizeof(value));
+        bb_switch_renderer_set_fsr1(strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0);
     }
     if (bb_ingame_set_trophy_popups) {
         strcpy(value, "on");

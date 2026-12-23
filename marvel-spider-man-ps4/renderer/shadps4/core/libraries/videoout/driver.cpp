@@ -159,6 +159,7 @@ void VideoOutDriver::Close(s32 handle) {
     std::memset(main_port.groups.data(), 0, sizeof(main_port.groups));
     std::memset(&main_port.vblank_status, 0, sizeof(main_port.vblank_status));
     main_port.flip_status = FlipStatus{};
+    main_port.flip_pending_atomic.store(0, std::memory_order_relaxed);
 
     // Re-initialize buffers
     std::memset(main_port.buffer_slots.data(), 0, sizeof(main_port.buffer_slots));
@@ -920,6 +921,7 @@ void VideoOutDriver::Flip(const Request& req) {
             --flip_status.gc_queue_num;
         }
         --flip_status.flip_pending_num;
+        port->flip_pending_atomic.store(flip_status.flip_pending_num, std::memory_order_relaxed);
     }
 
     // Trigger flip events for the port.
@@ -972,6 +974,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
             ++port->flip_status.gc_queue_num;
         }
         ++port->flip_status.flip_pending_num; // integral GPU and CPU pending flips counter
+        port->flip_pending_atomic.store(port->flip_status.flip_pending_num, std::memory_order_relaxed);
         port->flip_status.submit_tsc = Libraries::Kernel::sceKernelReadTsc();
     }
 

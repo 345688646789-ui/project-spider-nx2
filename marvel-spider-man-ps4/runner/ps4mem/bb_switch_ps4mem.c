@@ -698,8 +698,8 @@ void bb_ps4mem_gpu_unpin(BbSwitchPs4Mem *m)
     pthread_mutex_unlock(&m->lock);
 }
 
-void *bb_ps4mem_gpu_span_pinned(BbSwitchPs4Mem *m, uintptr_t address,
-                                size_t bytes, unsigned access)
+static void *ps4mem_span_pinned_impl(BbSwitchPs4Mem *m, uintptr_t address,
+                                     size_t bytes, unsigned access, unsigned read_prot_mask)
 {
     if (!m || !access || (access & ~3u) || !inside(address, bytes, m->arena, m->arena_bytes))
         return NULL;
@@ -710,12 +710,27 @@ void *bb_ps4mem_gpu_span_pinned(BbSwitchPs4Mem *m, uintptr_t address,
         const Region *r = m->mapped_by_address[i];
         if (r->end <= next) continue;
         if (r->start > next ||
-            ((access & 1) && !(r->prot & 0x11)) ||
+            ((access & 1) && !(r->prot & read_prot_mask)) ||
             ((access & 2) && !(r->prot & 0x22))) return NULL;
         if (r->end >= end) return (void *)address;
         next = r->end;
     }
     return NULL;
+}
+
+void *bb_ps4mem_gpu_span_pinned(BbSwitchPs4Mem *m, uintptr_t address,
+                                size_t bytes, unsigned access)
+{
+    return ps4mem_span_pinned_impl(m, address, bytes, access, 0x11u);
+}
+
+// v32: AJM audio batch/input buffers in Spider-Man live in "Sound virtual alloc" (prot=0x2, CPU
+// write-only in guest metadata but backed by RW host memory). Allow prot & (0x11 | 0x02) for reads
+// strictly via this AJM-only helper without weakening unrelated GPU/HLE memory checks.
+void *bb_ps4mem_span_pinned_allow_wo(BbSwitchPs4Mem *m, uintptr_t address,
+                                     size_t bytes, unsigned access)
+{
+    return ps4mem_span_pinned_impl(m, address, bytes, access, 0x11u | 0x02u);
 }
 
 static int32_t query_protection(const void *address, void **start, void **end,
@@ -986,13 +1001,16 @@ static int32_t batch_map_flags(Ps4BatchMapEntry *entries, int32_t count,
 
 static int32_t batch_map(Ps4BatchMapEntry *entries, int32_t count, int32_t *out_count)
 {
+    static uint32_t bm_logged = 0;
     const int32_t result = batch_map_flags(entries, count, out_count, MAP_FIXED_FLAG);
-    char message[200];
-    snprintf(message, sizeof(message),
-             "v7 sceKernelBatchMap: entries=%p count=%d flags=%#x (fixed) ret=%#x processed=%d\n",
-             (void *)entries, count, (unsigned)MAP_FIXED_FLAG, (unsigned)result,
-             out_count ? *out_count : -1);
-    if (active_memory) note(active_memory, message);
+    if (active_memory && (result != 0 || __atomic_fetch_add(&bm_logged, 1, __ATOMIC_RELAXED) < 5u)) {
+        char message[200];
+        snprintf(message, sizeof(message),
+                 "v7 sceKernelBatchMap: entries=%p count=%d flags=%#x (fixed) ret=%#x processed=%d\n",
+                 (void *)entries, count, (unsigned)MAP_FIXED_FLAG, (unsigned)result,
+                 out_count ? *out_count : -1);
+        note(active_memory, message);
+    }
     return result;
 }
 

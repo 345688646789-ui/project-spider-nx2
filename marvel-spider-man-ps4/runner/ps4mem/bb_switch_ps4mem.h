@@ -43,6 +43,8 @@ void bb_ps4mem_gpu_pin(BbSwitchPs4Mem *memory);
 void bb_ps4mem_gpu_unpin(BbSwitchPs4Mem *memory);
 void *bb_ps4mem_gpu_span_pinned(BbSwitchPs4Mem *memory, uintptr_t address,
                                 size_t bytes, unsigned access);
+void *bb_ps4mem_span_pinned_allow_wo(BbSwitchPs4Mem *memory, uintptr_t address,
+                                     size_t bytes, unsigned access);
 
 typedef struct {
     uintptr_t start, end;

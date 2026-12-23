@@ -99,7 +99,21 @@ static const Setting SETTINGS[] = {
      OFF_ON_01, {NULL}, {NULL}, NOT_01},
     {"effect_ssr", "Screen-space reflections", NULL, "Reflections the original game never used.", 0,
      ORDER_END, 0, OFF_ON_01, {NULL}, {NULL}, NOT_01},
-    {"light_grid_1080p", "1080p light grid", "Performance",
+    {"vrs_mode", "VRS shading rate", "Performance",
+     "Variable Rate Shading on large 3D passes (live, no restart).", 0, ORDER_END, 0,
+     {"off", "2x2", "4x4"}, {"Off", "2x2", "4x4"},
+     {"Full 1x1 native shading (baseline).", "Coarse 2x2 shading (~540p fragment rate).",
+      "Coarse 4x4 shading (aggressive GPU save)."},
+     {NULL}, "Your own VRS mode from config.ini."},
+    {"honest_flush_us", "GPU flush interval", NULL,
+     "Submission batch window in microseconds (live, no restart).", 0, ORDER_END, 0,
+     {"2000", "5000", "10000"}, {"2000 us", "5000 us", "10000 us"},
+     {"2000 us (v30 baseline).", "5000 us (more batching).", "10000 us (aggressive batching)."},
+     {NULL}, "Your own flush interval from config.ini."},
+    {"fsr1_mode", "FSR 1.0 upscaler", NULL,
+     "AMD FSR 1.0 (EASU + RCAS) post-upscale when input < output (live, no restart).", 0, ORDER_END, 0,
+     OFF_ON, {NULL}, {"0", "1"}, NOT_ON_OFF},
+    {"light_grid_1080p", "1080p light grid", NULL,
      "Sizes the game's light grid for 1080p, for fewer light draws.", 0, ORDER_END, 0, OFF_ON_01,
      {NULL}, {NULL}, NOT_01},
     {"lower_corpse_physics", "Lighter corpse physics", NULL,
@@ -607,7 +621,8 @@ static int row_live(const BbLauncher *m, const Row *row)
     if (row->r.live) return 1;
     // perf_overlay and its items (perf_overlay_*).
     if (!strncmp(key, "perf_overlay", 12) || !strcmp(key, "shader_overlay") || !strcmp(key, "trophy_popups") ||
-        !strcmp(key, "cutscene_30fps"))
+        !strcmp(key, "cutscene_30fps") || !strcmp(key, "vrs_mode") || !strcmp(key, "honest_flush_us") ||
+        !strcmp(key, "fsr1_mode"))
         return 1;
     if (!strcmp(key, "fps")) return m->fps_live && strcmp(row->r.values[row->r.index], "30") != 0;
     return 0;
@@ -1795,6 +1810,10 @@ static void draw_hints(BbLauncher *m, const Canvas *c)
         x += icon(c, hints[i].icon, x, middle, s);
         x = text_draw(m, c, st, x + gap, baseline, hints[i].text, TAN, 255);
     }
+    // Credit footer (Project Spider signature)
+    const Style credit = {FONT_TEXT, 14.0f * s, 0, 0};
+    text_at(m, c, credit, cx, (int)lrintf(708.0f * s), ALIGN_CENTRE,
+            "Port made by CATLANTERN with Grok Bot", TAN, 150);
 }
 
 // The two grounds (plain, and with the title), made once per screen size.

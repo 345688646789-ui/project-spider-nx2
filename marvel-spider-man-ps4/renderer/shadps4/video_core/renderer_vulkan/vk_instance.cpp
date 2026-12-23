@@ -413,7 +413,7 @@ bool Instance::CreateDevice() {
         compute_shader_derivatives_features =
             feature_chain.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
     }
-    // v31: VK_KHR_fragment_shading_rate (pipeline VRS 2x2 by default for aggressive FPS boost).
+    // v32: VK_KHR_fragment_shading_rate (pipeline VRS off by default; live toggleable via overlay).
     fragment_shading_rate = add_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
     if (fragment_shading_rate) {
         fragment_shading_rate_features =
@@ -427,7 +427,7 @@ bool Instance::CreateDevice() {
     }
     {
         const char* vrs_env = std::getenv("BB_VRS");
-        const std::string_view vrs_str = (vrs_env && vrs_env[0]) ? std::string_view(vrs_env) : "2x2";
+        const std::string_view vrs_str = (vrs_env && vrs_env[0]) ? std::string_view(vrs_env) : "off";
         if (vrs_str == "0" || vrs_str == "off" || vrs_str == "1x1") {
             vrs_rate = vk::Extent2D{1, 1};
         } else if (vrs_str == "2x1") {
@@ -753,8 +753,13 @@ bool Instance::CreateDevice() {
         LOG_WARNING(Render_Vulkan, "v31: vkCmdSetFragmentShadingRateKHR not loaded; disabling VRS");
         fragment_shading_rate = false;
     }
+    if (fragment_shading_rate) {
+        SetRuntimeVrsPacked(vrs_rate.width, vrs_rate.height);
+    } else {
+        SetRuntimeVrsPacked(1, 1);
+    }
     vrs_active = fragment_shading_rate && (vrs_rate.width > 1 || vrs_rate.height > 1);
-    LOG_INFO(Render_Vulkan, "v31: VRS {} (ext={}, pipelineFSR={}, rate={}x{}, mode={})",
+    LOG_INFO(Render_Vulkan, "v32: VRS {} (ext={}, pipelineFSR={}, initial={}x{}, mode={})",
              vrs_active ? "ACTIVE" : "off", fragment_shading_rate,
              fragment_shading_rate_features.pipelineFragmentShadingRate, vrs_rate.width,
              vrs_rate.height, vrs_depth_only ? "depth" : "all");
@@ -1076,4 +1081,45 @@ vk::Format Instance::GetSupportedFormat(const vk::Format format,
     return format;
 }
 
+namespace {
+std::atomic<u32> g_runtime_vrs_packed{(1u << 8) | 1u};
+} // namespace
+
+u32 GetRuntimeVrsPacked() noexcept {
+    return g_runtime_vrs_packed.load(std::memory_order_relaxed);
+}
+
+void SetRuntimeVrsPacked(u32 width, u32 height) noexcept {
+    const u32 w = (width == 1 || width == 2 || width == 4) ? width : 1u;
+    const u32 h = (height == 1 || height == 2 || height == 4) ? height : 1u;
+    g_runtime_vrs_packed.store((w << 8) | h, std::memory_order_relaxed);
+}
+
 } // namespace Vulkan
+
+extern "C" void bb_switch_renderer_set_vrs(const char* mode) {
+    u32 w = 1, h = 1;
+    const char* label = "off";
+    if (mode && mode[0]) {
+        const std::string_view s(mode);
+        if (s == "2x2") {
+            w = 2; h = 2; label = "2x2";
+        } else if (s == "4x4") {
+            w = 4; h = 4; label = "4x4";
+        } else if (s == "2x1") {
+            w = 2; h = 1; label = "2x1";
+        } else if (s == "1x2") {
+            w = 1; h = 2; label = "1x2";
+        } else if (s == "4x2") {
+            w = 4; h = 2; label = "4x2";
+        } else if (s == "2x4") {
+            w = 2; h = 4; label = "2x4";
+        }
+    }
+    const u32 next = (w << 8) | h;
+    const u32 prev = Vulkan::GetRuntimeVrsPacked();
+    if (next != prev) {
+        Vulkan::SetRuntimeVrsPacked(w, h);
+        std::fprintf(stderr, "v32: overlay VRS -> %s (%ux%u)\n", label, w, h);
+    }
+}

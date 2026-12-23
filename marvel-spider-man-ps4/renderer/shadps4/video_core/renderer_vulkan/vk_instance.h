@@ -324,6 +324,10 @@ public:
     }
 
     /// v31: VK_KHR_fragment_shading_rate active for coarse fragment shading (default 2x2).
+    bool IsFragmentShadingRateSupported() const noexcept {
+        return fragment_shading_rate;
+    }
+
     bool IsFragmentShadingRateActive() const noexcept {
         return vrs_active;
     }
@@ -643,5 +647,9 @@ private:
 /// bbport memory statistics: device-local VMA memory blocks and the allocations in them (the
 /// difference is free space VMA keeps).
 void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes);
+
+/// v32: Runtime VRS shading rate packed as (width << 8) | height (default 1x1 = OFF).
+u32 GetRuntimeVrsPacked() noexcept;
+void SetRuntimeVrsPacked(u32 width, u32 height) noexcept;
 
 } // namespace Vulkan

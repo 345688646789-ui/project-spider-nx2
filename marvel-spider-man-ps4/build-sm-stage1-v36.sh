@@ -8,7 +8,7 @@ export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 export PATH="$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH"
 BUILD="${BUILD:-$ROOT/build}"
 RECOMP_LIB="${RECOMP_LIB:-$BUILD/sm_recomp/libsmrecomp.a}"
-OUT="${OUT:-$BUILD/sm_ps4_stage1_v31.nro}"
+OUT="${OUT:-$BUILD/sm_ps4_stage1_v36.nro}"
 TOOLCHAIN="$DEVKITPRO/libounce/cmake/Switch2.cmake"
 
 if [[ ! -f "$RECOMP_LIB" ]]; then
@@ -22,7 +22,7 @@ cmake -S "$ROOT/runner/bootrun" -B "$BUILD/runner" -G "Unix Makefiles" \
     "-DBB_CPU_LIB=$BUILD/cpu/libbbcpu-switch2.a" \
     "-DBB_RENDERER_LIB=$BUILD/renderer/libbbgpu-switch.a" \
     "-DBB_ONLINE_LIB=$BUILD/online/libbbnet-switch.a" \
-    "-DBB_RECOMP_SWITCH_LIB=$RECOMP_LIB" "-DBB_MENU_LABEL=0.1.0-s1-v31"
+    "-DBB_RECOMP_SWITCH_LIB=$RECOMP_LIB" "-DBB_MENU_LABEL=0.1.0-s1-v36"
 
 rm -f "$BUILD/runner/bloodborne-ounce.elf" "$BUILD/runner/bloodborne-ounce.nro" "$BUILD/runner/bloodborne-ounce.nacp"
 cmake --build "$BUILD/runner" --parallel "${JOBS:-4}" --target bloodborne-ounce_nro

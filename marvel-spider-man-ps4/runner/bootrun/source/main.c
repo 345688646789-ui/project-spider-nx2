@@ -1893,14 +1893,21 @@ int main(int argc, char **argv)
         // v29: breadcrumbs off by default (GPU fault gone since the toaster); dev/env.txt can
         // still turn them on with BB_BREADCRUMBS=1.
         setenv("BB_BREADCRUMBS", "0", 0);
+        // v34: disable hot-path telemetry by default (restores InPlaceMemo in BufferCache and removes
+        // mutex/hashmap overhead on render-pass breaks). Still opt-in via dev/env.txt.
+        setenv("BB_BUFFER_STATS", "0", 0);
+        setenv("BB_PASS_BREAKS", "0", 0);
         {
             const char *bc = getenv("BB_BREADCRUMBS"), *tc = getenv("BB_TEXTURE_COPY"),
                        *se = getenv("BB_SUBMIT_EACH");
             const char *hf = getenv("BB_HONEST_FLUSH_US"), *vrs = getenv("BB_VRS"),
                        *vrsm = getenv("BB_VRS_MODE");
-            report("v31: BB_BREADCRUMBS=%s BB_TEXTURE_COPY=%s BB_SUBMIT_EACH=%s BB_HONEST_FLUSH_US=%s BB_VRS=%s BB_VRS_MODE=%s\n",
+            const char *bs = getenv("BB_BUFFER_STATS"), *pb = getenv("BB_PASS_BREAKS");
+            const char *fsr1 = getenv("BB_FSR1");
+            report("v35: BB_BREADCRUMBS=%s BB_TEXTURE_COPY=%s BB_SUBMIT_EACH=%s BB_HONEST_FLUSH_US=%s BB_VRS=%s BB_VRS_MODE=%s BB_FSR1=%s BB_BUFFER_STATS=%s BB_PASS_BREAKS=%s\n",
                    bc ? bc : "(unset)", tc ? tc : "(unset)", se ? se : "0",
-                   hf ? hf : "5000(default)", vrs ? vrs : "2x2(default)", vrsm ? vrsm : "all(default)");
+                   hf ? hf : "2000(default)", vrs ? vrs : "off(default)", vrsm ? vrsm : "all(default)",
+                   fsr1 ? fsr1 : "off(default)", bs ? bs : "0", pb ? pb : "0");
         }
         report("STAGE general renderer start\n");
         if (bb_switch_bbgpu_init(&gpu_config, error, sizeof(error))) goto done;
@@ -2150,7 +2157,7 @@ int main(int argc, char **argv)
     // The game's functions compiled ahead of time (bloodborne-recomp, from the
     // player's own eboot), linked in when built; each one whose bytes the patches changed stays
     // with the interpreter (bbcpu's hash check). Without the library this only logs.
-    setenv("BB_RECOMP_TARGETS", "1", 0); // busiest translator and host-import targets, every 10 s
+    setenv("BB_RECOMP_TARGETS", "0", 0); // v34: off by default (avoids hot-path atomic step_counts); opt-in via dev/env.txt
     // The frame rate hooks' values (boot/bb_frame_rate.c; the recompiled code reads them).
     /* Stage 1: Bloodborne frame rate hooks disabled */
     // Host versions of hot game functions, set before the library so it leaves them out.

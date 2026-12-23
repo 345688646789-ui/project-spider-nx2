@@ -1433,23 +1433,23 @@ void TextureCache::GarbageCollectImages() {
     // emergency (unused images freed whatever they are) never started, while the marks came
     // from the driver's budget. On the port the host heap decides, budget or not.
     if (bb_host_heap_free) {
-        // The room counts the free space inside the allocator's blocks too: an image freed there
-        // never reaches the heap, so each eviction would otherwise lower the marks.
+        // v36: Tuned for Spider-Man Manhattan gameplay (2048 MiB big-alloc + ~735 MiB regular heap,
+        // live big-allocs 2069-2133 MiB). Emergency only below 160 MiB free so normal gameplay
+        // stays out of panic sweeps while pressure starts smoothly at 448 MiB.
         bb_heap_free_bytes = bb_host_heap_free();
-        bb_heap_emergency = bb_heap_free_bytes < 448_MB;
+        bb_heap_emergency = bb_heap_free_bytes < 160_MB;
         u64 vma_blocks = 0, vma_used = 0;
         Vulkan::VmaDeviceUsage(vma_blocks, vma_used);
         const u64 room = total_used_memory + bb_heap_free_bytes +
                          (vma_blocks > vma_used ? vma_blocks - vma_used : 0);
         const auto below = [room](u64 reserve) { return room > reserve ? room - reserve : 0; };
-        // Pressure from 832 MiB free (BB_GC_PRESSURE_RESERVE_MB).
         static const u64 pressure_reserve = [] {
             const char* env = std::getenv("BB_GC_PRESSURE_RESERVE_MB");
-            return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 832, 704, 1280) << 20;
+            return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 448, 256, 1280) << 20;
         }();
-        trigger_gc_memory = below(1280_MB);
+        trigger_gc_memory = below(768_MB);
         pressure_gc_memory = below(pressure_reserve);
-        critical_gc_memory = below(704_MB);
+        critical_gc_memory = below(256_MB);
         BbStats::gc_trigger_bytes.store(trigger_gc_memory, std::memory_order_relaxed);
         BbStats::gc_critical_bytes.store(critical_gc_memory, std::memory_order_relaxed);
     }
@@ -1457,6 +1457,14 @@ void TextureCache::GarbageCollectImages() {
         return;
     }
     if (total_used_memory < trigger_gc_memory) {
+        return;
+    }
+    // v34: Rate-limit LRU sweeps to once every 16 submissions (~12-25 Hz instead of 200-400 Hz)
+    // so deferred freed-pending GPU destructions have time to complete and TextureCache::mutex
+    // is not hammered on every single command buffer submission.
+    // v36: Always rate-limit to once every 16 submissions (~15-30 Hz) even in emergency so
+    // deferred freed-pending GPU destructions finish before the next sweep runs.
+    if ((gc_tick & 15u) != 0) {
         return;
     }
     static const u64 idle_seconds = [] {
@@ -1483,26 +1491,34 @@ void TextureCache::GarbageCollectImages() {
     bool aggresive = false;
     u64 below_tick = 0;
     size_t num_deletions = 0;
+    size_t sweep_evicted = 0;
+    static constexpr size_t kMaxEvictionsPerSweep = 32;
     u32 visited = 0;
     u32 visit_limit = 256;
 
     // emergency: over the critical mark after evicting what was unused for a second.
+    // v36: Never nuke textures used in the last 2 s (v35's 16-tick / 0.04 s emergency evicted
+    // 460-834 live textures mid-frame and stalled Manhattan web-swinging streaming), and cap
+    // total evictions per sweep at 32 across all passes.
     const auto configure = [&](bool allow_aggressive, bool emergency = false) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        // At 1-2 fps while loading, 160 submissions were seconds: nothing was old enough.
         const u64 ticks_to_destroy = std::min<u64>(
-            emergency && bb_heap_emergency ? 16 : aggresive ? 160 : pressured ? 80 : 16, gc_tick);
+            emergency && bb_heap_emergency ? 128 : aggresive ? 160 : pressured ? 80 : 16, gc_tick);
         below_tick = gc_tick - ticks_to_destroy;
         if (!pressured && !aggresive) {
             below_tick = std::min(below_tick, idle_tick);
+        } else if (emergency && bb_heap_emergency) {
+            below_tick = std::min(below_tick, tick_seconds_ago(2));
         } else if (!emergency && second >= vram_short_until.load(std::memory_order_relaxed)) {
             const u64 seconds = aggresive ? 1 : pressure_idle_seconds;
             below_tick = std::min(below_tick, tick_seconds_ago(seconds));
         }
-        num_deletions = emergency && bb_heap_emergency ? 200 : aggresive ? 40 : pressured ? 20 : 10;
+        const size_t rem = sweep_evicted < kMaxEvictionsPerSweep ? (kMaxEvictionsPerSweep - sweep_evicted) : 0;
+        const size_t want = emergency && bb_heap_emergency ? 32 : aggresive ? 24 : pressured ? 16 : 10;
+        num_deletions = std::min(want, rem);
         visited = 0;
-        visit_limit = emergency && bb_heap_emergency ? 2048 : 256;
+        visit_limit = emergency && bb_heap_emergency ? 512 : 256;
     };
     const auto clean_up = [&](ImageId image_id) {
         if (num_deletions == 0 || ++visited > visit_limit) {
@@ -1544,6 +1560,7 @@ void TextureCache::GarbageCollectImages() {
             DownloadImageMemory(image_id, true);
             ++gc_downloads;
         }
+        ++sweep_evicted;
         ++gc_evictions;
         BbStats::gc_freed_images.fetch_add(1, std::memory_order_relaxed);
         FreeImage(image_id);
@@ -1580,12 +1597,13 @@ void TextureCache::GarbageCollectImages() {
     // The rules above keep those for accuracy, but loading a new area with the last one's images
     // still held runs the heap out: what the GPU wrote 10 s ago and nobody used since is most
     // likely of a place left behind, and a crash loses more than a stale texture would.
-    if (bb_heap_emergency && total_used_memory >= critical_gc_memory) {
+    if (bb_heap_emergency && total_used_memory >= critical_gc_memory &&
+        sweep_evicted < kMaxEvictionsPerSweep) {
         size_t forced = 0;
         u32 forced_visits = 0;
-        // Unused for 3 s, up to 128 a call.
+        // v36: Unused for 3 s, capped at 16 (and within kMaxEvictionsPerSweep=32 total).
         lru_cache.ForEachItemBelow(tick_seconds_ago(3), [&](ImageId image_id) {
-            if (forced >= 128 || ++forced_visits > 4096) {
+            if (forced >= 16 || sweep_evicted >= kMaxEvictionsPerSweep || ++forced_visits > 1024) {
                 return true;
             }
             auto& image = slot_images[image_id];
@@ -1596,6 +1614,7 @@ void TextureCache::GarbageCollectImages() {
             ++bb_forced[0];
             bb_forced[1] += image.info.guest_size;
             ++forced;
+            ++sweep_evicted;
             ++gc_evictions;
             BbStats::gc_freed_images.fetch_add(1, std::memory_order_relaxed);
             FreeImage(image_id);

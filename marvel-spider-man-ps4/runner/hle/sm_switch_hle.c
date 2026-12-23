@@ -408,12 +408,14 @@ static void sm_posix_pthread_yield(void)
 {
 #ifdef __SWITCH__
     const uint64_t now = armGetSystemTick();
-    const uint64_t reset_ticks = armGetSystemTickFreq() / 1000u; // 1 ms
+    const uint64_t reset_ticks = armGetSystemTickFreq() / 500u; // 2 ms
     if (now - g_sm_yield_last_tick > reset_ticks) g_sm_yield_streak = 0;
     g_sm_yield_last_tick = now;
-    if (++g_sm_yield_streak >= 32u) {
-        svcSleepThread(100000); // 100 us gentle backoff for tight spin loops
-        g_sm_yield_streak = 16u;
+    const uint32_t streak = ++g_sm_yield_streak;
+    if (streak >= 32u) {
+        const int64_t sleep_ns = streak >= 128u ? 1000000 : streak >= 64u ? 500000 : 250000;
+        if (g_sm_yield_streak > 256u) g_sm_yield_streak = 256u;
+        svcSleepThread(sleep_ns); // v33: progressive backoff (250 us -> 500 us -> 1 ms)
         return;
     }
 #endif
