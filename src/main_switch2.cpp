@@ -67,8 +67,8 @@ class SpidermansdSwitch2App : public rex::app::TitleApp {
 }  // namespace
 
 int main(int argc, char** argv) {
-  BootTrace("[boot] BUILD_V46 main(): entered (argc=%d)", argc);
-  BootTrace("[boot] BUILD_V46 EXP: v1.2: Noir SharedMemory vtx_unpoison + AMD FSR 1.0 (EASU+RCAS) + async LSFG 3.1 + FPS CAP 30/UNCAPPED; Port made by CATLANTERN with Grok Bot; Frame Gen & FSR OFF by default; L+R+Down = Overlay Menu; L+R+Plus = FPS HUD; L+R+Minus = Blackbox");
+  BootTrace("[boot] BUILD_V47 main(): entered (argc=%d)", argc);
+  BootTrace("[boot] BUILD_V47 EXP: v1.3: Astra Audit (native 2x MSAA w/ safe fallback + 128KiB pread cache + pthread_detach reaper + honest swap_id/7-bucket GPU/queue profiling) + AMD FSR 1.0 + LSFG 3.1; Port made by CATLANTERN with Grok Bot; Defaults: FG 2X PERF 75%, FSR ON HIGH, 30 FPS CAP, HUD OFF; L+R+Down = Menu");
   BootTrace("[boot] BUILD_V42 EXP DOWNSCALE: video mode reported to title = 960x540 (16:9, widescreen=1, hi_def=1), was 1280x720 -> title picks 1120x632");
   Switch2InitClocks();
   // BUILD_V11: disable NAK uniform-GPR promotion before any Vulkan device exists
@@ -118,7 +118,8 @@ int main(int argc, char** argv) {
   raw_args.push_back("--gpu.vulkan.submit_on_primary_buffer_end=false");
   // BUILD_V42: disable anisotropic texture filtering on Switch 2 handheld 561 MHz GPU (saves texture bandwidth).
   raw_args.push_back("--gpu.anisotropic_override=0");
-  raw_args.push_back("--gpu.xenos.native_2x_msaa=false");
+  // BUILD_V47: enable native 2x MSAA when OunceVK reports full 2x color/depth/stencil/int support (auto-falls back to 4x otherwise).
+  raw_args.push_back("--gpu.xenos.native_2x_msaa=true");
   raw_args.push_back("--gpu.xenos.gamma_render_target_as_unorm16=false");
   raw_args.push_back("--gpu.xenos.occlusion_query_enable=false");
   // BUILD_V42: disable guest 60 Hz VBlank quantization (Switch 2 FIFO swapchain still caps at 60 Hz without tearing).

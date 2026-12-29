@@ -7,8 +7,8 @@
 recompiled to ARM64 C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk), and graphics go through
 the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
-> **Status: WIP / experimental.** Current source version: **v1.2.0** (`BUILD_V46`), built on the
-> `BUILD_V41` `960x540` performance base, with optional AMD FSR 1.0 upscaling, LSFG 3.1 frame generation and an in-game menu. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
+> **Status: WIP / experimental.** Current source version: **v1.3.0** (`BUILD_V47`), built on the
+> `BUILD_V41` `960x540` performance base, with AMD FSR 1.0 upscaling, LSFG 3.1 frame generation and an in-game menu. Everything below comes from real tests on one Switch 2 (firmware 23.0.1, kaiHEN).
 >
 > **Bring your own Xbox 360 dump.** This repository contains no game files, no binaries and no
 > recompiled game code. See the legal notice below.
@@ -25,6 +25,43 @@ the ReXGlue Xenos Vulkan backend on Mesa NVK (OunceVK).
 
 ---
 
+
+## v1.3.0 (`BUILD_V47`) — what's new
+
+Engineering update based on an external code audit (the audit itself ran on Linux x86-64 synthetic
+tests, not on the console).
+
+- **Native 2x MSAA:** `--gpu.xenos.native_2x_msaa=true`. At startup the port checks that OunceVK
+  supports `VK_SAMPLE_COUNT_2_BIT` for the sample-count masks and for the render-target formats
+  `R8G8B8A8_UNORM`, `R16G16B16A16_SFLOAT`, `R32_UINT` and `D24S8`. If anything is missing it safely
+  falls back to 4x MSAA. The log line `BUILD_V47 MSAA_CAPS:` and the `MSAA_RT` lines show what was
+  requested and what was created.
+- **File reads (`src/switch2_shims.cpp`):** 1024 per-fd locks instead of the `fd % 64` striped locks,
+  plus a 128 KiB read-ahead cache for read-only regular files (at most 2 MiB of RAM), invalidated on
+  `close()` and writes. `CMakeLists.txt` now links with `-Wl,--wrap=close`.
+- **`pthread_detach` leak fix:** detached threads are handed to a small background reaper thread that
+  `pthread_join()`s them, so their Horizon OS resources are released instead of leaking.
+- **Honest profiling:** `swap_id` per physical `XE_SWAP`, Vulkan GPU timestamps with
+  `timestampPeriod`, valid-bit masking and availability checks, 7 separate GPU buckets
+  (`drw`, `xfr`, `rfast`, `rfb`, `clr`, `rcopy`, `tex`, plus overflow), and timings for the queue lock,
+  `vkQueueSubmit`, swapchain acquire, FSR and present. See the `BUILD_V47 PERF` / `BUILD_V47 AUDIT`
+  lines in `sdmc:/switch/spidermansd/logs/boot_trace.log`, including MSAA render-target counts,
+  EDRAM resolve bytes (fast / fallback / readback), I/O cache hits and detach/reap counters.
+- **Default overlay preset (`L + R + Down`):** `FRAME GEN: 2X`, `FG MODE: PERF`, `FLOW SCALE: 75%`,
+  `FSR 1.0: ON`, `FSR SHARP: HIGH`, `FPS CAP: 30 FPS`, `FPS HUD: OFF`. Frame Generation still needs
+  your own licensed `Lossless.dll`; without it the port runs without FG. For a clean native profile,
+  turn `FRAME GEN` and `FSR 1.0` off and set `FPS CAP: UNCAPPED` in the menu.
+- **Patch fixes:** `patches/0006-rexglue-sdk-fsr1-v46.patch` now contains the pieces that were missing
+  for a clean apply on plain rexglue-sdk v0.13.1 (`GetVtxUnpoisonCount`, `RequestRange`,
+  `host_viewport_cache_`). New `patches/0007-rexglue-sdk-audit-v47.patch` (applied after `0006`)
+  carries the v47 SDK changes, including the `HostViewportCache` sources that `0006` referenced.
+- **Hardware result:** the user confirmed **30 FPS unplugged, on battery**, on Switch 2 with `v47`
+  (with the default preset, which includes 2x Frame Generation).
+- **You must use your own legally obtained Xbox 360 game files** and, for Frame Generation, your own
+  licensed Steam copy of Lossless Scaling (`Lossless.dll`). No game files, binaries or recompiled game
+  code are in this repository.
+
+**Port made by CATLANTERN with Grok Bot.**
 
 ## v1.2.0 (`BUILD_V46`) — what's new
 

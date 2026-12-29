@@ -20,15 +20,15 @@ extern "C" void Switch2DumpBlackbox(const char* reason);
 // Defaults at boot: Frame Gen = OFF, FG Mode = PERF, Flow Scale = 50% (idx=1),
 // FPS Cap = 30 FPS (1), FPS HUD = OFF (0), Menu = CLOSED (0).
 namespace {
-std::atomic<int> g_fps_hud_visible{0};
+std::atomic<int> g_fps_hud_visible{0}; // 0 = OFF (default)
 std::atomic<int> g_menu_open{0};
 std::atomic<int> g_menu_cursor{0};
-std::atomic<int> g_fg_enabled{0};      // 0 = OFF, 1 = 2X
-std::atomic<int> g_fg_perf_mode{1};    // 1 = PERF, 0 = NORMAL
-std::atomic<int> g_fg_flow_idx{1};     // 0 = 25%, 1 = 50%, 2 = 75%
-std::atomic<int> g_fsr_enabled{0};     // 0 = OFF, 1 = ON (AMD FSR 1.0 EASU+RCAS)
-std::atomic<int> g_fsr_sharp_idx{1};   // 0 = LOW, 1 = MED, 2 = HIGH
-std::atomic<int> g_fps_cap_mode{0};    // 0 = 30 FPS, 1 = UNCAPPED
+std::atomic<int> g_fg_enabled{1};      // 0 = OFF, 1 = 2X (default ON)
+std::atomic<int> g_fg_perf_mode{1};    // 1 = PERF (default), 0 = NORMAL
+std::atomic<int> g_fg_flow_idx{2};     // 0 = 25%, 1 = 50%, 2 = 75% (default)
+std::atomic<int> g_fsr_enabled{1};     // 0 = OFF, 1 = ON (default AMD FSR 1.0 EASU+RCAS)
+std::atomic<int> g_fsr_sharp_idx{2};   // 0 = LOW, 1 = MED, 2 = HIGH (default)
+std::atomic<int> g_fps_cap_mode{0};    // 0 = 30 FPS (default), 1 = UNCAPPED
 std::atomic<int> g_fg_status{0};       // 0=OK/IDLE, 1=LOADING, 2=NO DLL, 3=NO VK FEAT, 4=INIT ERR
 std::atomic<uint32_t> g_fg_last_us{0}; // last LSFG compute time in microseconds
 std::atomic<int> g_fg_active{0};       // 1 if LSFG generated a frame recently
@@ -690,10 +690,75 @@ static std::atomic<uint32_t> g_prof_dr_ok{0};
 static std::atomic<uint32_t> g_prof_dr_fb{0};
 static std::atomic<uint32_t> g_prof_dclr{0};
 static std::atomic<uint32_t> g_prof_dops{0};
-static std::atomic<uint64_t> g_gpu_bkt_ns[5] = {};
+static std::atomic<uint64_t> g_gpu_bkt_ns[7] = {};
+static std::atomic<uint32_t> g_gpu_bkt_ovf{0};
 static std::atomic<uint32_t> g_gpu_bkt_frames{0};
 static std::atomic<uint64_t> g_gpu_busy_ns{0};
 static std::atomic<uint32_t> g_gpu_busy_subs{0};
+
+// BUILD_V47: honest swap_id, queue/submit/presenter timings, MSAA 2x/4x & Resolve bytes/readbacks
+static std::atomic<uint64_t> g_swap_id{0};
+static std::atomic<uint64_t> g_qlock_wait_ticks{0};
+static std::atomic<uint32_t> g_qlock_acqs{0};
+static std::atomic<uint64_t> g_vk_submit_ticks{0};
+static std::atomic<uint32_t> g_vk_submits{0};
+static std::atomic<uint64_t> g_pres_acq_ticks{0};
+static std::atomic<uint64_t> g_pres_fsr_ticks{0};
+static std::atomic<uint64_t> g_pres_prs_ticks{0};
+static std::atomic<uint32_t> g_pres_phys_frames{0};
+static std::atomic<uint32_t> g_pres_total_presents{0};
+static std::atomic<uint32_t> g_msaa_rt_1x{0};
+static std::atomic<uint32_t> g_msaa_rt_2x_ok{0};
+static std::atomic<uint32_t> g_msaa_rt_2x_fb4{0};
+static std::atomic<uint32_t> g_msaa_rt_4x{0};
+static std::atomic<uint64_t> g_res_fast_bytes{0};
+static std::atomic<uint64_t> g_res_fb_bytes{0};
+static std::atomic<uint32_t> g_res_cpu_rb{0};
+
+extern "C" void Switch2GetIoCacheStats(uint64_t* hits, uint64_t* misses,
+                                       uint64_t* hit_bytes, uint64_t* miss_bytes,
+                                       uint64_t* direct_reads);
+extern "C" void Switch2GetPthreadDetachStats(uint64_t* req, uint64_t* reaped);
+
+extern "C" void Switch2BeginSwap(uint64_t swap_id) {
+  g_swap_id.store(swap_id, std::memory_order_relaxed);
+}
+extern "C" uint64_t Switch2GetCurrentSwapId(void) {
+  return g_swap_id.load(std::memory_order_relaxed);
+}
+extern "C" void Switch2NoteQueueLockWait(uint64_t ticks) {
+  g_qlock_wait_ticks.fetch_add(ticks, std::memory_order_relaxed);
+  g_qlock_acqs.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" void Switch2NoteVkSubmit(uint64_t ticks) {
+  g_vk_submit_ticks.fetch_add(ticks, std::memory_order_relaxed);
+  g_vk_submits.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" void Switch2NotePresenterTiming(uint64_t acq_ticks, uint64_t fsr_ticks,
+                                           uint64_t prs_ticks, int physical_frame) {
+  g_pres_acq_ticks.fetch_add(acq_ticks, std::memory_order_relaxed);
+  g_pres_fsr_ticks.fetch_add(fsr_ticks, std::memory_order_relaxed);
+  g_pres_prs_ticks.fetch_add(prs_ticks, std::memory_order_relaxed);
+  g_pres_total_presents.fetch_add(1, std::memory_order_relaxed);
+  if (physical_frame) {
+    g_pres_phys_frames.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+extern "C" void Switch2NoteMsaaRt(uint32_t req_samples, uint32_t created_samples) {
+  if (req_samples == 1) {
+    g_msaa_rt_1x.fetch_add(1, std::memory_order_relaxed);
+  } else if (req_samples == 2) {
+    if (created_samples == 2) g_msaa_rt_2x_ok.fetch_add(1, std::memory_order_relaxed);
+    else g_msaa_rt_2x_fb4.fetch_add(1, std::memory_order_relaxed);
+  } else if (req_samples >= 4) {
+    g_msaa_rt_4x.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+extern "C" void Switch2NoteResolveBytes(int is_fast, uint64_t bytes, int cpu_readback) {
+  if (is_fast) g_res_fast_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  else g_res_fb_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  if (cpu_readback) g_res_cpu_rb.fetch_add(1, std::memory_order_relaxed);
+}
 
 extern "C" void Switch2NoteGpuBusyNs(uint64_t ns) {
   g_gpu_busy_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -704,14 +769,23 @@ extern "C" void Switch2NoteDepthOnlySkip(void) {
   g_prof_dops.fetch_add(1, std::memory_order_relaxed);
 }
 
-extern "C" void Switch2NoteGpuBuckets(uint64_t drw_ns, uint64_t xfr_ns, uint64_t rf_ns,
-                                      uint64_t rfb_ns, uint64_t clr_ns) {
+extern "C" void Switch2NoteGpuBuckets7(uint64_t drw_ns, uint64_t xfr_ns, uint64_t rf_ns,
+                                       uint64_t rfb_ns, uint64_t clr_ns, uint64_t rcopy_ns,
+                                       uint64_t tex_ns, uint32_t ovf) {
   g_gpu_bkt_ns[0].fetch_add(drw_ns, std::memory_order_relaxed);
   g_gpu_bkt_ns[1].fetch_add(xfr_ns, std::memory_order_relaxed);
   g_gpu_bkt_ns[2].fetch_add(rf_ns, std::memory_order_relaxed);
   g_gpu_bkt_ns[3].fetch_add(rfb_ns, std::memory_order_relaxed);
   g_gpu_bkt_ns[4].fetch_add(clr_ns, std::memory_order_relaxed);
+  g_gpu_bkt_ns[5].fetch_add(rcopy_ns, std::memory_order_relaxed);
+  g_gpu_bkt_ns[6].fetch_add(tex_ns, std::memory_order_relaxed);
+  if (ovf) g_gpu_bkt_ovf.fetch_add(ovf, std::memory_order_relaxed);
   g_gpu_bkt_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" void Switch2NoteGpuBuckets(uint64_t drw_ns, uint64_t xfr_ns, uint64_t rf_ns,
+                                      uint64_t rfb_ns, uint64_t clr_ns) {
+  Switch2NoteGpuBuckets7(drw_ns, xfr_ns, rf_ns, rfb_ns, clr_ns, 0, 0, 0);
 }
 
 extern "C" void Switch2NoteInvalidFetch(void) {
@@ -911,15 +985,20 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
   const double gframe_ms   = s_frames ? (static_cast<double>(gbusy_ns) / (1000000.0 * static_cast<double>(s_frames))) : 0.0;
   const uint32_t bkt_n     = g_gpu_bkt_frames.exchange(0, std::memory_order_relaxed);
   const double bkt_scale   = s_frames ? (1.0 / (1000000.0 * static_cast<double>(s_frames))) : 0.0;
-  const double g_drw = static_cast<double>(g_gpu_bkt_ns[0].exchange(0, std::memory_order_relaxed)) * bkt_scale;
-  const double g_xfr = static_cast<double>(g_gpu_bkt_ns[1].exchange(0, std::memory_order_relaxed)) * bkt_scale;
-  const double g_rf  = static_cast<double>(g_gpu_bkt_ns[2].exchange(0, std::memory_order_relaxed)) * bkt_scale;
-  const double g_rfb = static_cast<double>(g_gpu_bkt_ns[3].exchange(0, std::memory_order_relaxed)) * bkt_scale;
-  const double g_clr = static_cast<double>(g_gpu_bkt_ns[4].exchange(0, std::memory_order_relaxed)) * bkt_scale;
-  char gput_buf[128];
+  const double g_drw   = static_cast<double>(g_gpu_bkt_ns[0].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_xfr   = static_cast<double>(g_gpu_bkt_ns[1].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_rf    = static_cast<double>(g_gpu_bkt_ns[2].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_rfb   = static_cast<double>(g_gpu_bkt_ns[3].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_clr   = static_cast<double>(g_gpu_bkt_ns[4].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_rcopy = static_cast<double>(g_gpu_bkt_ns[5].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const double g_tex   = static_cast<double>(g_gpu_bkt_ns[6].exchange(0, std::memory_order_relaxed)) * bkt_scale;
+  const uint32_t g_ovf = g_gpu_bkt_ovf.exchange(0, std::memory_order_relaxed);
+  char gput_buf[224];
   if (bkt_n || gbusy_sub) {
-    std::snprintf(gput_buf, sizeof(gput_buf), "gframe=%.1f(%us) bkt=%.1f(drw=%.1f xfr=%.1f rf=%.1f rfb=%.1f clr=%.1f)",
-                  gframe_ms, gbusy_sub, g_drw + g_xfr + g_rf + g_rfb + g_clr, g_drw, g_xfr, g_rf, g_rfb, g_clr);
+    std::snprintf(gput_buf, sizeof(gput_buf),
+                  "gpu_ts=%.1fms(%us) bkt7=%.1f(drw=%.1f xfr=%.1f rfast=%.1f rfb=%.1f clr=%.1f rcopy=%.1f tex=%.1f ovf=%u)",
+                  gframe_ms, gbusy_sub, g_drw + g_xfr + g_rf + g_rfb + g_clr + g_rcopy + g_tex,
+                  g_drw, g_xfr, g_rf, g_rfb, g_clr, g_rcopy, g_tex, g_ovf);
   } else {
     std::snprintf(gput_buf, sizeof(gput_buf), "na");
   }
@@ -935,7 +1014,7 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
   const uint32_t r2tm4 = g_prof_r2t_miss[4].exchange(0, std::memory_order_relaxed);
   const uint32_t bar_orig = g_prof_bar_orig.exchange(0, std::memory_order_relaxed);
   const uint32_t bar_emit = g_prof_bar_emit.exchange(0, std::memory_order_relaxed);
-  BootTrace("[boot] BUILD_V46 PERF: fps=%.1f avg=%.1fms p95=%.1fms fg=%d/%.1fms fsr=%d cap=%d fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f gpu=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu vtx_unpoison=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
+  BootTrace("[boot] BUILD_V47 PERF: fps=%.1f avg=%.1fms p95=%.1fms fg=%d/%.1fms fsr=%d cap=%d fwait=%.1f rwait=%.1f draw=%.1f res=%.1f upl=%.1f sub=%.1f cpu_swap=%.1f cpu=%uMHz gpumhz=%uMHz draws=%llu resolves=%llu reval=%llu uploads=%llu vtx_unpoison=%llu pipes=%llu(+%llu/fail=%llu) ph=%u inv=%u xfers=%u/%u dr=%u/%u r2t=%u/%u/%u r2tm=%u/%u/%u/%u/%u bar=%u/%u rclr=%u/%u dops=%u %s xma=%u/%u",
             fps, avg_ms, p95_ms, g_fg_active.load(std::memory_order_relaxed), static_cast<double>(g_fg_last_us.load(std::memory_order_relaxed)) * 0.001, g_fsr_enabled.load(std::memory_order_relaxed), g_fps_cap_mode.load(std::memory_order_relaxed),
             static_cast<double>(t_fwait) * to_ms_per_frame,
             static_cast<double>(t_rwait) * to_ms_per_frame,
@@ -956,6 +1035,46 @@ extern "C" void Switch2ReportPerfFrame(uint64_t gpu_refresh_us, uint64_t draws, 
             cur_xma_ok - s_prev_xma_ok,
             cur_xma_err - s_prev_xma_err);
 
+  {
+    const uint64_t ql_ticks = g_qlock_wait_ticks.exchange(0, std::memory_order_relaxed);
+    const uint32_t ql_acqs  = g_qlock_acqs.exchange(0, std::memory_order_relaxed);
+    const uint64_t vk_sub_t = g_vk_submit_ticks.exchange(0, std::memory_order_relaxed);
+    const uint32_t vk_sub_n = g_vk_submits.exchange(0, std::memory_order_relaxed);
+    const uint64_t p_acq_t  = g_pres_acq_ticks.exchange(0, std::memory_order_relaxed);
+    const uint64_t p_fsr_t  = g_pres_fsr_ticks.exchange(0, std::memory_order_relaxed);
+    const uint64_t p_prs_t  = g_pres_prs_ticks.exchange(0, std::memory_order_relaxed);
+    const uint32_t p_phys   = g_pres_phys_frames.exchange(0, std::memory_order_relaxed);
+    const uint32_t p_tot    = g_pres_total_presents.exchange(0, std::memory_order_relaxed);
+    const uint64_t res_fb   = g_res_fast_bytes.exchange(0, std::memory_order_relaxed);
+    const uint64_t res_fbb  = g_res_fb_bytes.exchange(0, std::memory_order_relaxed);
+    const uint32_t res_rb   = g_res_cpu_rb.exchange(0, std::memory_order_relaxed);
+    uint64_t io_hits = 0, io_misses = 0, io_hb = 0, io_mb = 0, io_dir = 0;
+    Switch2GetIoCacheStats(&io_hits, &io_misses, &io_hb, &io_mb, &io_dir);
+    uint64_t pth_req = 0, pth_reap = 0;
+    Switch2GetPthreadDetachStats(&pth_req, &pth_reap);
+    BootTrace("[boot] BUILD_V47 AUDIT: swap_id=%llu pres=%u/%u(acq=%.2f fsr=%.2f prs=%.2f) qlock=%.2fms(%u) vksub=%.2fms(%u) msaa_rt(1x=%u 2x_ok=%u 2x_fb4=%u 4x=%u) res_kb(fast=%llu fb=%llu rb=%u) io(hit=%llu/%lluKB miss=%llu/%lluKB dir=%llu) pth_det=%llu/%llu",
+              static_cast<unsigned long long>(g_swap_id.load(std::memory_order_relaxed)),
+              p_phys, p_tot,
+              static_cast<double>(p_acq_t) * to_ms_per_frame,
+              static_cast<double>(p_fsr_t) * to_ms_per_frame,
+              static_cast<double>(p_prs_t) * to_ms_per_frame,
+              static_cast<double>(ql_ticks) * to_ms_per_frame, ql_acqs,
+              static_cast<double>(vk_sub_t) * to_ms_per_frame, vk_sub_n,
+              g_msaa_rt_1x.load(std::memory_order_relaxed),
+              g_msaa_rt_2x_ok.load(std::memory_order_relaxed),
+              g_msaa_rt_2x_fb4.load(std::memory_order_relaxed),
+              g_msaa_rt_4x.load(std::memory_order_relaxed),
+              static_cast<unsigned long long>(res_fb / 1024ull),
+              static_cast<unsigned long long>(res_fbb / 1024ull),
+              res_rb,
+              static_cast<unsigned long long>(io_hits),
+              static_cast<unsigned long long>(io_hb / 1024ull),
+              static_cast<unsigned long long>(io_misses),
+              static_cast<unsigned long long>(io_mb / 1024ull),
+              static_cast<unsigned long long>(io_dir),
+              static_cast<unsigned long long>(pth_req),
+              static_cast<unsigned long long>(pth_reap));
+  }
   s_win_start_ms = now_ms;
   s_frames = 0;
   s_gpu_us_sum = 0;

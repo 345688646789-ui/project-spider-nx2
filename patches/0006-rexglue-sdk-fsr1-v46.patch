@@ -2576,3 +2576,497 @@ index 3937433..0aa0456 100644
  
    if (!memexport_ranges_.empty()) {
      for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+diff --git a/src/gpu/xenos/primitive_processor.cpp b/src/gpu/xenos/primitive_processor.cpp
+index 7c64a2d..4341e4b 100644
+--- a/src/gpu/xenos/primitive_processor.cpp
++++ b/src/gpu/xenos/primitive_processor.cpp
+@@ -759,7 +759,7 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+ 
+   if (cacheable.index_buffer_type == ProcessedIndexBufferType::kGuestDMA ||
+       cacheable.index_buffer_type == ProcessedIndexBufferType::kHostBuiltinForDMA) {
+-    if (!shared_memory_.RequestRange(guest_index_base, guest_index_buffer_needed_bytes)) {
++    if (!shared_memory_.RequestRange(guest_index_base, guest_index_buffer_needed_bytes, /*is_vertex_or_index=*/true)) {
+       REXGPU_FAIL(false,
+                   "PrimitiveProcessor: Failed to request index buffer 0x{:08X}, 0x{:X} "
+                   "bytes needed, in the shared memory",
+diff --git a/src/gpu/xenos/shared_memory.cpp b/src/gpu/xenos/shared_memory.cpp
+index 0357959..296bff2 100644
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -28,8 +28,24 @@
+ #include <rex/math.h>
+ #include <rex/memory.h>
+ 
++#if defined(__SWITCH__)
++extern "C" bool Switch2UseStrictTextureRevalidation() __attribute__((weak));
++#endif
++
+ namespace rex::gpu {
+ 
++namespace {
++
++static_assert(std::atomic_ref<u64>::is_always_lock_free);
++static_assert(std::atomic_ref<u64>::required_alignment == alignof(u64));
++
++/** Writes valid page bits atomically so they can be read without the lock. */
++inline void StoreBits(u64& bits, u64 value) {
++  std::atomic_ref<u64>(bits).store(value, std::memory_order_relaxed);
++}
++
++}  // namespace
++
+ SharedMemory::SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch)
+     : physical_memory_(memory), write_watch_(watch) {
+   page_size_log2_ = rex::log2_ceil(static_cast<u32>(rex::memory::GetPageSize()));
+@@ -56,6 +72,11 @@ void SharedMemory::InitializeCommon() {
+   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
+   system_page_flags_valid_.assign(num_system_page_flags_, 0);
+   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
++  if (revalidate_enabled_) {
++    const size_t pages = static_cast<size_t>(kBufferSize) >> page_size_log2_;
++    resolve_gpu_written_bits_.assign(num_system_page_flags_, 0);
++    resolve_snapshot_hash_.assign(pages, 0);
++  }
+ 
+   write_listener_ = write_watch_.AddWriteListener(*this);
+   write_listener_registered_ = true;
+@@ -113,22 +134,32 @@ void SharedMemory::ShutdownCommon() {
+   page_sample_.shrink_to_fit();
+   page_sample_streak_.clear();
+   page_sample_streak_.shrink_to_fit();
++  resolve_gpu_written_bits_.clear();
++  resolve_gpu_written_bits_.shrink_to_fit();
++  resolve_snapshot_hash_.clear();
++  resolve_snapshot_hash_.shrink_to_fit();
+   revalidate_enabled_ = false;
+   upload_ranges_count_.store(0, std::memory_order_relaxed);
++  vtx_unpoison_count_.store(0, std::memory_order_relaxed);
+ }
+ 
+ void SharedMemory::InvalidateAllPages() {
+   auto lock = AcquireLock();
+ 
+-  std::fill(system_page_flags_valid_.begin(), system_page_flags_valid_.end(), static_cast<u64>(0));
++  for (u64& bits : system_page_flags_valid_) {
++    StoreBits(bits, 0);
++  }
+   std::fill(system_page_flags_valid_and_gpu_written_.begin(),
+             system_page_flags_valid_and_gpu_written_.end(), static_cast<u64>(0));
++  std::fill(resolve_gpu_written_bits_.begin(), resolve_gpu_written_bits_.end(), static_cast<u64>(0));
+ }
+ 
+ void SharedMemory::SetSystemPageFlagsValidWithGPUDataWritten() {
+   auto lock = AcquireLock();
+ 
+-  system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
++  for (u32 i = 0; i < num_system_page_flags_; ++i) {
++    StoreBits(system_page_flags_valid_[i], system_page_flags_valid_and_gpu_written_[i]);
++  }
+ }
+ 
+ void SharedMemory::ClearCache() {
+@@ -272,7 +303,7 @@ void SharedMemory::FireWatchesLocked(u32 page_first, u32 page_last, bool invalid
+   }
+ }
+ 
+-void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
++void SharedMemory::RangeWrittenByGPU(u32 start, u32 length, bool from_resolve) {
+   if (length == 0 || start >= kBufferSize) {
+     return;
+   }
+@@ -281,15 +312,47 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
+   u32 page_first = start >> page_size_log2_;
+   u32 page_last = end >> page_size_log2_;
+ 
++  // BUILD_TASM_V4: Only snapshot resolve_snapshot_hash_ on 0->1 transition of resolve_gpu_written_bits_!
++  // Render targets stay at fixed physical addresses and are resolved 50-60x/frame; re-hashing
++  // ~100 MB/frame of unchanged guest RAM on every resolve cost ~11 ms/frame CPU in res=.
+   if (revalidate_enabled_ && !page_check_ms_.empty()) {
++    const size_t page_size = static_cast<size_t>(1) << page_size_log2_;
++    const bool track_resolve = from_resolve && !resolve_snapshot_hash_.empty() &&
++                               !resolve_gpu_written_bits_.empty();
+     for (u32 pg = page_first; pg <= page_last; ++pg) {
+       page_check_ms_[pg] = 0;
++      if (track_resolve &&
++          (resolve_gpu_written_bits_[pg >> 6] & (static_cast<u64>(1) << (pg & 63))) == 0) {
++        const u8* guest_ptr = GetPhysicalForRead(physical_memory_, pg << page_size_log2_, page_size);
++        resolve_snapshot_hash_[pg] = guest_ptr ? XXH3_64bits(guest_ptr, page_size) : 0;
++      }
+     }
+   }
+ 
+   FireWatches(page_first, page_last, true);
+ 
+   MarkRangeValid(start, length, true);
++
++  // BUILD_V46: Track resolve-written pages separately from memexport-written pages.
++  if (revalidate_enabled_ && !resolve_gpu_written_bits_.empty()) {
++    auto lock = AcquireLock();
++    u32 block_first = page_first >> 6;
++    u32 block_last = page_last >> 6;
++    for (u32 i = block_first; i <= block_last; ++i) {
++      u64 bits = UINT64_MAX;
++      if (i == block_first) {
++        bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++      }
++      if (i == block_last && (page_last & 63) != 63) {
++        bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++      }
++      if (from_resolve) {
++        resolve_gpu_written_bits_[i] |= bits;
++      } else {
++        resolve_gpu_written_bits_[i] &= ~bits;
++      }
++    }
++  }
+ }
+ 
+ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const {
+@@ -316,6 +379,29 @@ bool SharedMemory::IsRangeValid(const ScopeGuard&, u32 start, u32 length) const
+   return true;
+ }
+ 
++bool SharedMemory::AreAllPagesValidUnlocked(u32 start, u32 length) const {
++  u32 page_first = start >> page_size_log2_;
++  u32 page_last = (start + length - 1) >> page_size_log2_;
++  u32 block_first = page_first >> 6;
++  u32 block_last = page_last >> 6;
++  for (u32 i = block_first; i <= block_last; ++i) {
++    u64 range_bits = UINT64_MAX;
++    if (i == block_first) {
++      range_bits &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
++    }
++    if (i == block_last && (page_last & 63) != 63) {
++      range_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
++    }
++    // Only the GPU thread sets bits, so a relaxed load is enough.
++    u64 valid = std::atomic_ref<const u64>(system_page_flags_valid_[i])
++                    .load(std::memory_order_relaxed);
++    if ((valid & range_bits) != range_bits) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_allocations,
+                                                     [[maybe_unused]] u32 length_allocations) {
+   REX_ASSERT_ALWAYS(
+@@ -346,9 +432,12 @@ void SharedMemory::MarkRangeValid(u32 start, u32 length, bool written_by_gpu) {
+       if (i == valid_block_last && (valid_page_last & 63) != 63) {
+         valid_bits &= (static_cast<u64>(1) << ((valid_page_last & 63) + 1)) - 1;
+       }
+-      system_page_flags_valid_[i] |= valid_bits;
++      StoreBits(system_page_flags_valid_[i], system_page_flags_valid_[i] | valid_bits);
+       u64& gpu_written = system_page_flags_valid_and_gpu_written_[i];
+       gpu_written = written_by_gpu ? (gpu_written | valid_bits) : (gpu_written & ~valid_bits);
++      if (!written_by_gpu && !resolve_gpu_written_bits_.empty()) {
++        resolve_gpu_written_bits_[i] &= ~valid_bits;
++      }
+     }
+   }
+ 
+@@ -385,8 +474,8 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     return true;
+   }
+ 
+-  std::vector<std::pair<u32, u32>> merged_ranges;
+-  merged_ranges.reserve(count);
++  merged_ranges_.clear();
++  merged_ranges_.reserve(count);
+   for (size_t i = 0; i < count; ++i) {
+     u32 start = ranges[i].first;
+     u32 length = ranges[i].second;
+@@ -396,21 +485,21 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+     if (start > kBufferSize || (kBufferSize - start) < length) {
+       return false;
+     }
+-    merged_ranges.emplace_back(start, length);
++    merged_ranges_.emplace_back(start, length);
+   }
+-  if (merged_ranges.empty()) {
++  if (merged_ranges_.empty()) {
+     return true;
+   }
+ 
+   REX_PROFILE_SCOPE("gpu");
+ 
+   std::sort(
+-      merged_ranges.begin(), merged_ranges.end(),
++      merged_ranges_.begin(), merged_ranges_.end(),
+       [](const std::pair<u32, u32>& a, const std::pair<u32, u32>& b) { return a.first < b.first; });
+   size_t merged_write = 0;
+-  for (size_t i = 1; i < merged_ranges.size(); ++i) {
+-    std::pair<u32, u32>& range_previous = merged_ranges[merged_write];
+-    const std::pair<u32, u32>& range_current = merged_ranges[i];
++  for (size_t i = 1; i < merged_ranges_.size(); ++i) {
++    std::pair<u32, u32>& range_previous = merged_ranges_[merged_write];
++    const std::pair<u32, u32>& range_current = merged_ranges_[i];
+     u64 previous_end =
+         static_cast<u64>(range_previous.first) + static_cast<u64>(range_previous.second);
+     u64 current_start = static_cast<u64>(range_current.first);
+@@ -421,18 +510,18 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
+             static_cast<u32>(current_end - static_cast<u64>(range_previous.first));
+       }
+     } else {
+-      merged_ranges[++merged_write] = range_current;
++      merged_ranges_[++merged_write] = range_current;
+     }
+   }
+-  merged_ranges.resize(merged_write + 1);
++  merged_ranges_.resize(merged_write + 1);
+ 
+-  for (const std::pair<u32, u32>& range : merged_ranges) {
++  for (const std::pair<u32, u32>& range : merged_ranges_) {
+     if (!AllocateHostGPUMemory(range.first, range.second)) {
+       return false;
+     }
+   }
+ 
+-  return UploadMergedRanges(merged_ranges.data(), merged_ranges.size(), count);
++  return UploadMergedRanges(merged_ranges_.data(), merged_ranges_.size(), count);
+ }
+ 
+ u64 SharedMemory::SamplePageHash(const u8* page_data) const {
+@@ -463,13 +552,19 @@ void SharedMemory::StoreUploadedPageHashes(u32 page_first, const u8* data, u32 p
+   }
+ }
+ 
+-u32 SharedMemory::RevalidateGuestPages(u32 page_first, u32 page_last, bool force, bool allow_invalid) {
++u32 SharedMemory::RevalidateGuestPages(u32 page_first, u32 page_last, bool force,
++                                       bool allow_invalid, bool is_vertex_or_index) {
+   if (!revalidate_enabled_ || system_page_flags_valid_.empty()) {
+     return 0;
+   }
+   u32 changed_pages = 0;
+   const u32 now = static_cast<u32>(Clock::QueryHostUptimeMillis()) | 1u;
+   const u32 page_size = static_cast<u32>(1) << page_size_log2_;
++  bool strict_tex = false;
++#if defined(__SWITCH__)
++  strict_tex = (Switch2UseStrictTextureRevalidation != nullptr &&
++                Switch2UseStrictTextureRevalidation());
++#endif
+   u32 run_first = UINT32_MAX;
+   auto flush_run = [&](u32 run_last) {
+     if (run_first != UINT32_MAX) {
+@@ -485,14 +580,46 @@ u32 SharedMemory::RevalidateGuestPages(u32 page_first, u32 page_last, bool force
+     }
+   };
+   for (u32 page = page_first; page <= page_last; ++page) {
++    const u32 blk = page >> 6;
+     const u64 bit = static_cast<u64>(1) << (page & 63);
+-    const bool valid = (system_page_flags_valid_[page >> 6] & bit) != 0;
+-    const bool gpu_written = (system_page_flags_valid_and_gpu_written_[page >> 6] & bit) != 0;
+-    if ((!allow_invalid && !valid) || !page_check_ms_[page] || gpu_written) {
++    const bool valid = (system_page_flags_valid_[blk] & bit) != 0;
++    const bool gpu_written = (system_page_flags_valid_and_gpu_written_[blk] & bit) != 0;
++    // BUILD_V46: Unpoison resolve-written pages repurposed by guest CPU for vertex/index buffers.
++    if (gpu_written) {
++      if (is_vertex_or_index && !resolve_gpu_written_bits_.empty() &&
++          (resolve_gpu_written_bits_[blk] & bit) != 0) {
++        const u8* page_data = GetPhysicalForRead(physical_memory_, page << page_size_log2_, page_size);
++        if (page_data && XXH3_64bits(page_data, page_size) != resolve_snapshot_hash_[page]) {
++          vtx_unpoison_count_.fetch_add(1, std::memory_order_relaxed);
++          page_stable_[page] = 0;
++          if (run_first == UINT32_MAX) {
++            run_first = page;
++          }
++          continue;
++        }
++      }
+       flush_run(page - 1);
+       continue;
+     }
+-    const u32 interval_ms = force ? 0u : static_cast<u32>(4) << std::min<u32>(page_stable_[page], 7);
++    if ((!allow_invalid && !valid) || !page_check_ms_[page]) {
++      flush_run(page - 1);
++      continue;
++    }
++    // BUILD_TASM_V4: Adaptive vertex/index revalidation — dynamic pages (stable==0) are checked
++    // immediately/2ms, while proven-static city meshes back off up to 64 ms and use 512 B sampling
++    // instead of full-hashing static vertex buffers 40x/frame on 8000+ draw Manhattan views.
++    u32 interval_ms;
++    if (force) {
++      interval_ms = (page_stable_[page] >= 3) ? 1u : 0u;
++    } else if (is_vertex_or_index) {
++      interval_ms = (page_stable_[page] == 0)
++                        ? 2u
++                        : (static_cast<u32>(2) << std::min<u32>(page_stable_[page], 5));
++    } else if (strict_tex) {
++      interval_ms = 16u;
++    } else {
++      interval_ms = static_cast<u32>(4) << std::min<u32>(page_stable_[page], 7);
++    }
+     if (now - page_check_ms_[page] < interval_ms) {
+       flush_run(page - 1);
+       continue;
+@@ -504,8 +631,9 @@ u32 SharedMemory::RevalidateGuestPages(u32 page_first, u32 page_last, bool force
+       continue;
+     }
+     constexpr u8 kFullHashEvery = 8;
+-    constexpr u8 kStableForSampling = 3;
+-    if (!force && page_stable_[page] >= kStableForSampling &&
++    const u8 stable_for_sampling = is_vertex_or_index ? 4u : 3u;
++    if (!force && (is_vertex_or_index || !strict_tex) &&
++        page_stable_[page] >= stable_for_sampling &&
+         page_sample_streak_[page] + 1 < kFullHashEvery &&
+         SamplePageHash(page_data) == page_sample_[page]) {
+       ++page_sample_streak_[page];
+@@ -546,15 +674,26 @@ u32 SharedMemory::RevalidateRange(u32 start, u32 length, bool force) {
+ 
+ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
+                                       [[maybe_unused]] size_t request_count,
+-                                      bool force_revalidate) {
++                                      bool force_revalidate, bool is_vertex_or_index) {
+   if (revalidate_enabled_) {
+     for (size_t i = 0; i < merged_count; ++i) {
+       const std::pair<u32, u32>& range = merged[i];
+       RevalidateGuestPages(range.first >> page_size_log2_,
+                            (range.first + range.second - 1) >> page_size_log2_,
+-                           force_revalidate);
++                           force_revalidate, /*allow_invalid=*/false, is_vertex_or_index);
+     }
+   }
++  // PR #757 (695e887): Skip the shared memory lock when every requested page is already valid.
++  bool all_valid = true;
++  for (size_t i = 0; i < merged_count; ++i) {
++    if (!AreAllPagesValidUnlocked(merged[i].first, merged[i].second)) {
++      all_valid = false;
++      break;
++    }
++  }
++  if (all_valid) {
++    return true;
++  }
+   upload_ranges_.clear();
+   auto append_upload_range = [this](u32 page_start, u32 page_count) {
+     if (!page_count) {
+@@ -671,7 +810,7 @@ bool SharedMemory::UploadMergedRanges(const std::pair<u32, u32>* merged, size_t
+   return UploadRanges(upload_ranges_);
+ }
+ 
+-bool SharedMemory::RequestRange(u32 start, u32 length) {
++bool SharedMemory::RequestRange(u32 start, u32 length, bool is_vertex_or_index) {
+   if (!length) {
+     return true;
+   }
+@@ -685,9 +824,9 @@ bool SharedMemory::RequestRange(u32 start, u32 length) {
+     return false;
+   }
+   const std::pair<u32, u32> range(start, length);
+-  // BUILD_V42: force immediate XXH3 check for small dynamic vertex/index ranges (<= 64 KB)
+-  // so ring-buffered UI/text quads never render stale/blinking vertices.
+-  return UploadMergedRanges(&range, 1, 1, length <= (64u * 1024u));
++  // BUILD_TASM_V4: force immediate XXH3 check for small dynamic buffers (<= 16 KB); larger
++  // vertex/index buffers use adaptive backoff (2..64 ms) + resolve unpoisoning.
++  return UploadMergedRanges(&range, 1, 1, length <= (16u * 1024u), is_vertex_or_index);
+ }
+ 
+ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
+@@ -726,8 +865,11 @@ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_rang
+     if (i == block_last && (page_last & 63) != 63) {
+       invalidate_bits &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
+     }
+-    system_page_flags_valid_[i] &= ~invalidate_bits;
++    StoreBits(system_page_flags_valid_[i], system_page_flags_valid_[i] & ~invalidate_bits);
+     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
++    if (!resolve_gpu_written_bits_.empty()) {
++      resolve_gpu_written_bits_[i] &= ~invalidate_bits;
++    }
+   }
+ 
+   FireWatchesLocked(page_first, page_last, false);
+diff --git a/src/gpu/xenos/shared_memory.h b/src/gpu/xenos/shared_memory.h
+index 1f292f7..71906c7 100644
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -93,7 +93,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    * @param ranges The ranges as start and length pairs.
+    */
+   bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count);
+-  bool RequestRange(u32 start, u32 length);
++  bool RequestRange(u32 start, u32 length, bool is_vertex_or_index = false);
+ 
+   /**
+    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless
+@@ -111,7 +111,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    * modifies them, and protects it. RequestRange must run before the GPU writes, so the CPU data is
+    * loaded into the parts of touched pages that the writes leave intact.
+    */
+-  void RangeWrittenByGPU(u32 start, u32 length);
++  void RangeWrittenByGPU(u32 start, u32 length, bool from_resolve = false);
+ 
+   /**
+    * Returns true when every page of the range holds the current guest data, uploaded or written by
+@@ -129,6 +129,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+   u32 RevalidateRange(u32 start, u32 length, bool force = false);
+   u64 GetRevalidatedPageCount() const { return revalidated_pages_.load(std::memory_order_relaxed); }
+   u64 GetUploadRangesCount() const { return upload_ranges_count_.load(std::memory_order_relaxed); }
++  u64 GetVtxUnpoisonCount() const { return vtx_unpoison_count_.load(std::memory_order_relaxed); }
+ 
+  protected:
+   SharedMemory(IPhysicalMemory& memory, IPhysicalWriteWatch& watch);
+@@ -186,19 +187,30 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+   u32 page_size_log2_;
+ 
+   // Software write-watch state (Switch 2): XXH3 page hashes with adaptive per-page backoff + sampling.
+-  u32 RevalidateGuestPages(u32 page_first, u32 page_last, bool force = false, bool allow_invalid = false);
++  u32 RevalidateGuestPages(u32 page_first, u32 page_last, bool force = false,
++                           bool allow_invalid = false, bool is_vertex_or_index = false);
+   u64 SamplePageHash(const u8* page_data) const;
+   bool revalidate_enabled_ = false;
+   std::atomic<u64> revalidated_pages_{0};
+   std::atomic<u64> upload_ranges_count_{0};
++  std::atomic<u64> vtx_unpoison_count_{0};
+   std::vector<u64> page_hash_;
+   std::vector<u32> page_check_ms_;
+   std::vector<u8> page_stable_;
+   std::vector<u64> page_sample_;
+   std::vector<u8> page_sample_streak_;
++  // BUILD_V46: Separate tracking of resolve-written GPU pages (vs memexport) for Noir vertex unpoisoning.
++  std::vector<u64> resolve_gpu_written_bits_;
++  std::vector<u64> resolve_snapshot_hash_;
+ 
+   bool AllocateHostGPUMemory(u32 start, u32 length);
+ 
++  /**
++   * Returns true when every page of the range is valid, without taking the lock. Runs on the GPU
++   * thread only.
++   */
++  bool AreAllPagesValidUnlocked(u32 start, u32 length) const;
++
+   /**
+    * Finds the pages of sorted, merged ranges that are not valid, and uploads them.
+    *
+@@ -208,7 +220,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+    * @return Whether the upload succeeded.
+    */
+   bool UploadMergedRanges(const std::pair<u32, u32>* merged, size_t merged_count,
+-                          size_t request_count, bool force_revalidate = false);
++                          size_t request_count, bool force_revalidate = false,
++                          bool is_vertex_or_index = false);
+   u32 host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
+   std::vector<u64> host_gpu_memory_sparse_allocated_;
+   u32 host_gpu_memory_sparse_allocations_ = 0;
+@@ -219,6 +232,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
+ 
+   /** Ranges to upload, generated by RequestRanges. */
+   std::vector<std::pair<u32, u32>> upload_ranges_;
++  /** Ranges merged by RequestRanges, used only on the GPU thread. */
++  std::vector<std::pair<u32, u32>> merged_ranges_;
+ 
+   // Members below are guarded by the memory watch lock.
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+index d79836b..5e3481f 100644
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -846,6 +846,8 @@ class VulkanCommandProcessor : public CommandProcessor {
+ 
+   SPIRVShaderTranslator::SystemConstants system_constants_;
+ 
++  draw_state::HostViewportCache host_viewport_cache_;
++
+   std::vector<draw_state::MemExportRange> memexport_ranges_;
+   // Contents of the memexport ranges before the current draw, for the full readback path to tell
+   // which data the draw wrote.

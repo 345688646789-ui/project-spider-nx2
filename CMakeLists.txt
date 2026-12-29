@@ -123,6 +123,7 @@ target_link_options(spidermansd PRIVATE
   -Wl,--allow-multiple-definition
   -Wl,--wrap=abort
   -Wl,--wrap=pthread_detach
+  -Wl,--wrap=close
   -Wl,--wrap=realloc
   -Wl,--wrap=calloc
   -Wl,--wrap=malloc

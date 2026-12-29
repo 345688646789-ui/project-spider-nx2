@@ -9,8 +9,9 @@ Diffs against upstream [rexglue-sdk v0.13.1](https://github.com/rexglue/rexglue-
 | `0002-ffmpeg-submodule-switch2.patch` | `thirdparty/FFmpeg` (`0604b46`) | Switch 2 aarch64 FFmpeg config (`config_switch2_aarch64.h`) |
 | `0003-spdlog-submodule-switch2.patch` | `thirdparty/spdlog` | `tm_gmtoff` guard for Switch |
 | `0005-rexglue-sdk-lsfg-v45-final.patch` | rexglue-sdk root, after `0001` | v1.1: `LsfgNx2` LSFG 3.1 compute engine (`lsfg_nx2.*`), optional Vulkan features, presenter 2-pass FG + overlay menu, FPS cap modes, `L + R + Down` menu input |
-| `0006-rexglue-sdk-fsr1-v46.patch` | rexglue-sdk root, after `0005` | v1.2.0: `Fsr1Nx2` AMD FSR 1.0 EASU+RCAS (`fsr1_nx2.*`, GLSL sources), presenter FSR pass + menu items `FSR 1.0` / `FSR SHARP`, Noir SharedMemory fix |
+| `0006-rexglue-sdk-fsr1-v46.patch` | rexglue-sdk root, after `0005` | v1.2.0 (updated in v1.3.0 with missing pieces for a clean apply): `Fsr1Nx2` AMD FSR 1.0 EASU+RCAS (`fsr1_nx2.*`, GLSL sources), presenter FSR pass + menu items `FSR 1.0` / `FSR SHARP`, Noir SharedMemory fix |
 | `0004-renderdoc-header-switch2.patch` | `thirdparty/renderdoc/renderdoc_app.h` | Treat `__SWITCH__` like Linux for the calling convention macro |
+| `0007-rexglue-sdk-audit-v47.patch` | rexglue-sdk root, after `0006` | v1.3.0 (`BUILD_V47`): native 2x MSAA capability check with 4x fallback and `MSAA_CAPS` log, Vulkan GPU timestamp fixes and 7-bucket GPU counters, `swap_id`, queue/submit/present timings, EDRAM resolve byte counters, `HostViewportCache`, plus SDK changes present in the v47 build |
 
 Notable changes in `0001` (verified on hardware in `BUILD_V39`/`V40` unless noted):
 
